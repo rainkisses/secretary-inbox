@@ -67,6 +67,8 @@
     queueUpdatedAt: null,
     queueDirty: false,
     queueReady: false,
+    queueVer: 0,            // 로컬 큐가 바뀔 때마다 +1
+    queuePushedVer: 0,      // 서버에 올라간 마지막 queueVer (-1 = 아직 안 올라간 씨앗)
     otherQueueRows: [],
     pushBusy: false,
     pushAgain: false,
@@ -403,6 +405,7 @@
       S.queueUpdatedAt = q.updatedAt || null;
       S.queueRowId = q.rowId || null;
       S.queueReady = true;
+      S.queuePushedVer = (S.queueRev > 0) ? S.queueVer : -1;
       return true;
     } catch (e) { return false; }
   }
@@ -418,7 +421,7 @@
     if (S.pushTimer) return;
     S.pushTimer = setTimeout(function () {
       S.pushTimer = null;
-      if (S.loaded && S.cryptoKey) pushQueue();
+      if (S.loaded && S.cryptoKey && (S.queueDirty || S.queuePushedVer !== S.queueVer)) pushQueue();
     }, 30);
   }
   async function pushQueue() {
@@ -426,6 +429,7 @@
     if (S.pushBusy) { S.pushAgain = true; return false; }
     if (!navigator.onLine) { S.queueDirty = true; persistQueue(); updateConn(); return false; }
     S.pushBusy = true;
+    const pushedVer = S.queueVer;
     const rev = S.queueRev + 1;
     const updatedAt = new Date().toISOString();
     const oldIds = [];
@@ -438,6 +442,7 @@
       S.queueUpdatedAt = updatedAt;
       S.queueRowId = (row && row.id) ? row.id : S.queueRowId;
       S.queueDirty = false;
+      S.queuePushedVer = pushedVer;
       S.otherQueueRows = [];
       persistQueue();
       oldIds.forEach(function (id) { if (id && id !== S.queueRowId) deleteRow(id).catch(function () {}); });
@@ -450,10 +455,16 @@
       return false;
     } finally {
       S.pushBusy = false;
-      if (S.pushAgain) { S.pushAgain = false; setTimeout(function () { if (S.loaded) pushQueue(); }, 60); }
+      if (S.pushAgain) {
+        S.pushAgain = false;
+        setTimeout(function () {
+          if (S.loaded && (S.queuePushedVer !== S.queueVer || S.queueDirty)) pushQueue();
+        }, 60);
+      }
     }
   }
   function queueChanged() {
+    S.queueVer++;
     persistQueue();
     renderQueue();
     updateCounts();
@@ -568,14 +579,16 @@
       if (sq) {
         const localWins = (S.queueDirty && S.queueRev >= sq.rev) || (S.queueRev > sq.rev);
         if (localWins) {
-          S.otherQueueRows = queues.map(function (q) { return q.rowId; });
-          if (!S.pushBusy) scheduleQueuePush();
+          // 아직 못 올린 로컬 변경이 있거나 로컬이 더 최신. 올릴 변경이 남아 있을 때만 다시 올린다.
+          S.otherQueueRows = queues.map(function (q) { return q.rowId; }).filter(function (id) { return id !== S.queueRowId; });
+          if ((S.queueDirty || S.queuePushedVer !== S.queueVer) && !S.pushBusy) scheduleQueuePush();
         } else {
           S.items = sq.items;
           S.queueRev = sq.rev;
           S.queueUpdatedAt = sq.updatedAt;
           S.queueRowId = sq.rowId;
           S.queueDirty = false;
+          S.queuePushedVer = S.queueVer;
           S.otherQueueRows = [];
           persistQueue();
           for (const q of queues) if (q.rowId !== sq.rowId) deleteRow(q.rowId).catch(function () {});
@@ -589,6 +602,8 @@
           S.queueReady = true;
           persistQueue();
         }
+        // 서버에 큐 행이 하나도 없음 → 로컬 상태를 올려 동기화 시작
+        S.queuePushedVer = -1;
         if (!S.pushBusy) scheduleQueuePush();
       }
 
@@ -1464,6 +1479,7 @@
       S.queueDirty = false;
       S.queueRowId = null;
       S.queueReady = true;
+      S.queuePushedVer = -1;
       persistQueue();
     }
     // 오프라인 대기 중인 첨부 복원 + 미리보기 URL
