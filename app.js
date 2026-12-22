@@ -1,0 +1,1726 @@
+/* 비서단 확인함 v1.0 — 똑띠·단디·야무가 올린 확인 대기 항목과 내가 남긴 지시·자료를
+ * 한곳에 모아 두는 종단간 암호화 확인함.
+ * - 클라이언트에서 AES-GCM-256으로 암호화해 Supabase(bridge_messages / bridge-files)에 저장
+ * - 지시 말풍선(kind text/image/file) · 수거 ack(kind ack) · 확인 대기 큐 상태(kind queue) 모두
+ *   이 앱 전용 채널(room_hash = SHA-256("secretary-inbox-v1:" + secret)) 안에서만 오감
+ * - 전용 키(secret, base64url 32바이트)는 최초 접속 URL의 #key= 프래그먼트로만 받아 localStorage에 저장
+ * - 이 파일에는 secret을 절대 넣지 않는다.
+ */
+(function () {
+  'use strict';
+
+  /* ================= 설정 ================= */
+  const CFG = {
+    url: 'https://acekvofdqoiahfjkzpod.supabase.co',
+    anonKey: 'sb_publishable_-jKVjkM4VVPFne9ag7cY7A_B3AbpA-L',
+    bucket: 'bridge-files',
+    table: 'bridge_messages',
+    roomPrefix: 'secretary-inbox-v1:',
+    maxFile: 52428800,             // 첨부 1개 최대 50MB
+    limit: 500,                    // 한 번에 불러오는 행 수
+    pollMs: 20000,                 // 새 상태·수거 배지(ack) 확인 주기
+    retryMs: 12000,                // 오프라인 대기 재전송 주기
+    keyLS: 'secretary_inbox_key_v1',
+    dataLS: 'secretary_inbox_v1',
+    queueLS: 'secretary_inbox_queue_v1',
+    themeLS: 'secretary_inbox_theme_v1',
+    enterLS: 'secretary_inbox_enter_v1',
+    installLS: 'secretary_inbox_install_v1',
+    tabLS: 'secretary_inbox_tab_v1',
+    toLS: 'secretary_inbox_to_v1',
+    idbName: 'secretary-inbox-v1',
+    idbStore: 'outbox'
+  };
+
+  const OWNERS = ['똑띠', '단디', '야무'];
+  const OWNER_CLS = { '똑띠': 'ttokti', '단디': 'dandi', '야무': 'yamu' };
+  const OWNER_ALIAS = {
+    '똑띠': '똑띠', 'ttokti': '똑띠', 'ttok': '똑띠', 'tokti': '똑띠',
+    '단디': '단디', 'dandi': '단디', 'dd': '단디',
+    '야무': '야무', 'yamu': '야무'
+  };
+  const ICON_SVG_HEAD =
+    '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M4 6.5l2.2 2.2L10 5"/><path d="M4 15.5l2.2 2.2L10 14"/><path d="M13 7h7"/><path d="M13 16h7"/></svg>';
+  // 초기 확인 대기 항목 (서버·기기에 큐 상태가 하나도 없을 때만 씨앗으로 깔림)
+  const SEED_BASE = Date.parse('2026-12-23T08:30:00+09:00');
+
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const $ = function (id) { return document.getElementById(id); };
+  const WD = ['일요일', '월요일', '화요일', '수요일', '목요일', '금요일', '토요일'];
+
+  const S = {
+    secret: '',
+    roomHash: '',
+    cryptoKey: null,
+    messages: [],
+    acks: [],
+    items: [],
+    filter: 'all',
+    tab: 'queue',
+    to: '똑띠',
+    itemCtx: null,
+    addOwner: '똑띠',
+    queueRev: 0,
+    queueRowId: null,
+    queueUpdatedAt: null,
+    queueDirty: false,
+    queueReady: false,
+    otherQueueRows: [],
+    pushBusy: false,
+    pushAgain: false,
+    undoState: null,
+    undo: null,
+    pendingFiles: [],          // { tmpId, file, url }
+    busy: new Set(),
+    blobUrls: new Map(),       // key → objectURL
+    memBlobs: new Map(),       // IndexedDB 불가 시 대체
+    online: (typeof navigator.onLine === 'boolean') ? navigator.onLine : true,
+    dbError: false,
+    loaded: false,
+    installEvent: null,
+    installMode: null,
+    installDismissed: false,
+    confirmTarget: null,
+    lightbox: null,
+    theme: 'auto',
+    enter: 'newline',
+    imgQueue: [],
+    imgBusy: false,
+    toastTimer: null,
+    toastAction: null,
+    undoTimer: null,
+    pollTimer: null,
+    retryTimer: null,
+    pushTimer: null
+  };
+
+  /* ================= 유틸 ================= */
+  function uuid() {
+    if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+    const b = crypto.getRandomValues(new Uint8Array(16));
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    const h = Array.from(b, function (x) { return x.toString(16).padStart(2, '0'); }).join('');
+    return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+  }
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function fmtTime(ts) { const d = new Date(ts); return pad2(d.getHours()) + ':' + pad2(d.getMinutes()); }
+  function ymd(ts) { const d = new Date(ts); return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); }
+  function full(ts) { return ymd(ts) + ' ' + fmtTime(ts); }
+  function dayLabel(ts) { const d = new Date(ts); return d.getFullYear() + '년 ' + (d.getMonth() + 1) + '월 ' + d.getDate() + '일 ' + WD[d.getDay()]; }
+  function fmtSize(n) {
+    n = Number(n) || 0;
+    if (n < 1024) return n + 'B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(n < 10240 ? 1 : 0) + 'KB';
+    return (n / (1024 * 1024)).toFixed(1) + 'MB';
+  }
+  function cleanText(raw) {
+    return String(raw == null ? '' : raw)
+      .replace(/\r\n?/g, '\n')
+      .replace(/^[ \t\n]+/, '')
+      .replace(/[ \t]+$/gm, '')
+      .replace(/\s+$/, '');
+  }
+  function msgTime(m) { return m.createdAt ? Date.parse(m.createdAt) : m.ts; }
+  function truncate(s, n) { s = String(s || ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+
+  function normOwner(v) {
+    const raw = String(v == null ? '' : v).trim();
+    if (OWNERS.indexOf(raw) >= 0) return raw;
+    const key = raw.toLowerCase();
+    return OWNER_ALIAS[key] || OWNER_ALIAS[raw] || '똑띠';
+  }
+
+  function hideToast() {
+    const el = $('toast');
+    if (el) el.hidden = true;
+    S.toastAction = null;
+  }
+  function toast(text, ms, actionLabel, actionFn) {
+    const el = $('toast');
+    $('toastText').textContent = text;
+    const btn = $('toastAct');
+    if (actionLabel && actionFn) {
+      btn.textContent = actionLabel;
+      btn.hidden = false;
+      S.toastAction = actionFn;
+    } else {
+      btn.hidden = true;
+      S.toastAction = null;
+    }
+    el.hidden = false;
+    clearTimeout(S.toastTimer);
+    S.toastTimer = setTimeout(function () { el.hidden = true; S.toastAction = null; }, ms || 2200);
+  }
+
+  /* ================= base64 / 암호화 ================= */
+  function b64urlToBytes(s) {
+    let t = String(s).replace(/-/g, '+').replace(/_/g, '/');
+    while (t.length % 4) t += '=';
+    const bin = atob(t);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function b64enc(bytes) {
+    let s = '';
+    const CH = 0x8000;
+    for (let i = 0; i < bytes.length; i += CH) s += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+    return btoa(s);
+  }
+  function b64dec(str) {
+    const bin = atob(str);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function cat(a, b) { const o = new Uint8Array(a.length + b.length); o.set(a, 0); o.set(b, a.length); return o; }
+  async function sha256hex(str) {
+    const d = await crypto.subtle.digest('SHA-256', enc.encode(str));
+    return Array.from(new Uint8Array(d), function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+  }
+  async function encryptJson(obj, key) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, enc.encode(JSON.stringify(obj)));
+    return b64enc(cat(iv, new Uint8Array(ct)));
+  }
+  async function decryptJson(payload, key) {
+    const raw = b64dec(payload);
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.slice(0, 12) }, key, raw.slice(12));
+    return JSON.parse(dec.decode(pt));
+  }
+  async function encryptBytes(bytes, key) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, bytes);
+    return cat(iv, new Uint8Array(ct));
+  }
+  async function decryptBytes(bytes, key) {
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes.slice(0, 12) }, key, bytes.slice(12));
+    return new Uint8Array(pt);
+  }
+
+  function parseSecret(raw) {
+    let s = String(raw == null ? '' : raw).trim();
+    const m = s.match(/[#&?]key=([A-Za-z0-9_-]{20,})/);
+    if (m) s = m[1];
+    if (!/^[A-Za-z0-9_-]+$/.test(s)) return null;
+    try {
+      const bytes = b64urlToBytes(s);
+      if (bytes.length !== 32) return null;
+      return { secret: s, bytes: bytes };
+    } catch (e) { return null; }
+  }
+  async function connect(raw) {
+    const p = parseSecret(raw);
+    if (!p) return false;
+    S.cryptoKey = await crypto.subtle.importKey('raw', p.bytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+    S.secret = p.secret;
+    S.roomHash = await sha256hex(CFG.roomPrefix + p.secret);
+    return true;
+  }
+
+  /* ================= Supabase ================= */
+  function apiHeaders(extra) {
+    const h = { apikey: CFG.anonKey, Authorization: 'Bearer ' + CFG.anonKey };
+    if (extra) for (const k in extra) h[k] = extra[k];
+    return h;
+  }
+  async function insertRow(rowObj) {
+    const res = await fetch(CFG.url + '/rest/v1/' + CFG.table, {
+      method: 'POST',
+      headers: apiHeaders({ 'Content-Type': 'application/json', Prefer: 'return=representation' }),
+      body: JSON.stringify(rowObj)
+    });
+    if (!res.ok) throw new Error('DB_' + res.status);
+    const out = await res.json();
+    return out && out[0];
+  }
+  async function deleteRow(id) {
+    const res = await fetch(CFG.url + '/rest/v1/' + CFG.table + '?id=eq.' + encodeURIComponent(id), {
+      method: 'DELETE', headers: apiHeaders()
+    });
+    if (!res.ok) throw new Error('DB_' + res.status);
+    return true;
+  }
+  async function fetchRows() {
+    const url = CFG.url + '/rest/v1/' + CFG.table +
+      '?select=id,kind,payload,file_path,file_size,created_at&room_hash=eq.' + encodeURIComponent(S.roomHash) +
+      '&order=created_at.asc&limit=' + CFG.limit;
+    const res = await fetch(url, { headers: apiHeaders(), cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP_' + res.status);
+    return res.json();
+  }
+  async function storagePut(path, blob) {
+    return fetch(CFG.url + '/storage/v1/object/' + CFG.bucket + '/' + path, {
+      method: 'POST',
+      headers: apiHeaders({ 'Content-Type': 'application/octet-stream', 'x-upsert': 'true', 'cache-control': '3600' }),
+      body: blob
+    });
+  }
+  async function storageGet(path) {
+    return fetch(CFG.url + '/storage/v1/object/' + CFG.bucket + '/' + path, { headers: apiHeaders(), cache: 'no-store' });
+  }
+  async function storageDel(path) {
+    return fetch(CFG.url + '/storage/v1/object/' + CFG.bucket + '/' + path, { method: 'DELETE', headers: apiHeaders() });
+  }
+
+  /* ================= IndexedDB (오프라인 첨부 대기) ================= */
+  function idbOpen() {
+    return new Promise(function (res, rej) {
+      if (!window.indexedDB) { rej(new Error('no-idb')); return; }
+      const r = indexedDB.open(CFG.idbName, 1);
+      r.onupgradeneeded = function () { if (!r.result.objectStoreNames.contains(CFG.idbStore)) r.result.createObjectStore(CFG.idbStore); };
+      r.onsuccess = function () { res(r.result); };
+      r.onerror = function () { rej(r.error || new Error('idb-open')); };
+    });
+  }
+  async function idbPut(key, blob) {
+    try {
+      const db = await idbOpen();
+      await new Promise(function (res, rej) {
+        const tx = db.transaction(CFG.idbStore, 'readwrite');
+        tx.objectStore(CFG.idbStore).put(blob, key);
+        tx.oncomplete = function () { res(); };
+        tx.onerror = function () { rej(tx.error); };
+      });
+    } catch (e) { S.memBlobs.set(key, blob); }
+  }
+  async function idbGet(key) {
+    if (S.memBlobs.has(key)) return S.memBlobs.get(key);
+    try {
+      const db = await idbOpen();
+      return await new Promise(function (res, rej) {
+        const tx = db.transaction(CFG.idbStore, 'readonly');
+        const rq = tx.objectStore(CFG.idbStore).get(key);
+        rq.onsuccess = function () { res(rq.result || null); };
+        rq.onerror = function () { rej(rq.error); };
+      });
+    } catch (e) { return null; }
+  }
+  async function idbDel(key) {
+    S.memBlobs.delete(key);
+    try {
+      const db = await idbOpen();
+      await new Promise(function (res, rej) {
+        const tx = db.transaction(CFG.idbStore, 'readwrite');
+        tx.objectStore(CFG.idbStore).delete(key);
+        tx.oncomplete = function () { res(); };
+        tx.onerror = function () { rej(tx.error); };
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ================= 로컬 저장 (지시 채팅) ================= */
+  function normalizeMsg(m) {
+    const o = {
+      localId: String(m.localId || uuid()),
+      id: m.id || null,
+      kind: (m.kind === 'image' || m.kind === 'file') ? m.kind : 'text',
+      text: typeof m.text === 'string' ? m.text : '',
+      to: normOwner(m.to),
+      itemId: m.itemId ? String(m.itemId) : '',
+      itemTitle: typeof m.itemTitle === 'string' ? m.itemTitle : '',
+      name: typeof m.name === 'string' ? m.name : '',
+      mime: typeof m.mime === 'string' ? m.mime : '',
+      size: Number(m.size) || 0,
+      ts: Number(m.ts) || Date.now(),
+      createdAt: m.createdAt || null,
+      filePath: m.filePath || null,
+      fileSize: Number(m.fileSize) || 0,
+      status: m.status || (m.id ? 'saved' : 'offline')
+    };
+    if (!o.id && o.status === 'sending') o.status = 'offline';   // 새로고침으로 끊긴 전송은 다시 대기
+    if (o.id) o.status = 'saved';
+    return o;
+  }
+  function loadLocalData() {
+    try {
+      const raw = localStorage.getItem(CFG.dataLS);
+      if (!raw) return;
+      const d = JSON.parse(raw);
+      if (d && Array.isArray(d.messages)) S.messages = d.messages.map(normalizeMsg);
+    } catch (e) { /* ignore */ }
+    S.messages.sort(function (a, b) { return msgTime(a) - msgTime(b); });
+  }
+  function persist() {
+    try {
+      localStorage.setItem(CFG.dataLS, JSON.stringify({ v: 1, messages: S.messages }));
+    } catch (e) { /* ignore */ }
+  }
+  function updateMsg(localId, patch) {
+    const m = S.messages.find(function (x) { return x.localId === localId; });
+    if (!m) return null;
+    for (const k in patch) m[k] = patch[k];
+    persist();
+    return m;
+  }
+
+  /* ================= 확인 대기 큐 ================= */
+  function initialSeed() {
+    const raw = [
+      ['똑띠', '디펜스 노트 북한 편 1부 공개 확인', '12/22 단디·야무 최종 합격, 공개 여부 결정 대기', '', ''],
+      ['똑띠', '국도 쉼터·화장실 제안서 국민생각함 제출', '12/22 최종 합격, 로그인·공개 범위 확인·제출 대기', '', ''],
+      ['똑띠', '사망신고 연동 통신 제안서 국민생각함 제출', '12/23 단디 최종 합격, 제출 대기', '', ''],
+      ['똑띠', '카드 실적 체크 v1.3 검수 방식·라벨', '단디 제외·야무 불가 회신, 자체 점검 마감 및 ‘혜택 23.5%’ 라벨 변경 여부', '', ''],
+      ['똑띠', 'DJI 오즈모 포켓 4P 구매 결정', '12/27 청계천 전(12/25 성탄절 고려) 오늘~내일 중 최저가 확인·결정', '', ''],
+      ['똑띠', '무신사 스탠다드 네이비 속기모 슬랙스', '33,890원 타임특가 (오늘 12/23 11:00 마감)', 'https://www.musinsa.com/products/2124223', '무신사 상품 페이지'],
+      ['똑띠', '비서단 인스타(cheongrim.ais) 1호 착수', '1호 제작·담당·마감 및 계정 개설 여부 확인', '', ''],
+      ['단디', '헬로카봇·디지몬 도감 수정본 재검수', '수정본 회신 대기', '', ''],
+      ['야무', '태현태윤 EP.03 v3 교체 업로드', '똑띠·단디 합격 완료, 교체 업로드·기존 영상 삭제·새 링크 회신 대기', '', ''],
+      ['야무', '보컬 앱 2종 (v3.0.1 / v1.0.1) 최종 확인', '단디 합격 완료, 야무 최종 확인 대기', '', ''],
+      ['야무', '기준본 대조 지침 해석 확인', '똑띠·단디 기준 정리 확정 답변 대기', '', '']
+    ];
+    return raw.map(function (r, i) {
+      return { id: 'seed-' + (i + 1), owner: r[0], title: r[1], memo: r[2], link: r[3], linkLabel: r[4], addedAt: SEED_BASE + i * 1000 };
+    });
+  }
+  function cleanItem(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const title = String(raw.title == null ? '' : raw.title).replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (!title) return null;
+    let link = String(raw.link == null ? '' : raw.link).trim().slice(0, 500);
+    if (link && !/^https?:\/\//i.test(link)) link = '';
+    return {
+      id: String(raw.id || ('it-' + uuid().slice(0, 8))).slice(0, 80),
+      owner: normOwner(raw.owner),
+      title: title,
+      memo: String(raw.memo == null ? '' : raw.memo).replace(/\s+/g, ' ').trim().slice(0, 600),
+      link: link,
+      linkLabel: String(raw.linkLabel == null ? '' : raw.linkLabel).trim().slice(0, 60),
+      addedAt: Number(raw.addedAt) || Date.now()
+    };
+  }
+  function loadLocalQueue() {
+    try {
+      const raw = localStorage.getItem(CFG.queueLS);
+      if (!raw) return false;
+      const q = JSON.parse(raw);
+      if (!q || !Array.isArray(q.items)) return false;
+      S.items = q.items.map(cleanItem).filter(Boolean);
+      S.queueRev = Number(q.rev) || 0;
+      S.queueDirty = !!q.dirty;
+      S.queueUpdatedAt = q.updatedAt || null;
+      S.queueRowId = q.rowId || null;
+      S.queueReady = true;
+      return true;
+    } catch (e) { return false; }
+  }
+  function persistQueue() {
+    try {
+      localStorage.setItem(CFG.queueLS, JSON.stringify({
+        v: 1, items: S.items, rev: S.queueRev, dirty: S.queueDirty,
+        updatedAt: S.queueUpdatedAt, rowId: S.queueRowId
+      }));
+    } catch (e) { /* ignore */ }
+  }
+  function scheduleQueuePush() {
+    if (S.pushTimer) return;
+    S.pushTimer = setTimeout(function () {
+      S.pushTimer = null;
+      if (S.loaded && S.cryptoKey) pushQueue();
+    }, 30);
+  }
+  async function pushQueue() {
+    if (!S.cryptoKey || !S.queueReady) return false;
+    if (S.pushBusy) { S.pushAgain = true; return false; }
+    if (!navigator.onLine) { S.queueDirty = true; persistQueue(); updateConn(); return false; }
+    S.pushBusy = true;
+    const rev = S.queueRev + 1;
+    const updatedAt = new Date().toISOString();
+    const oldIds = [];
+    if (S.queueRowId) oldIds.push(S.queueRowId);
+    (S.otherQueueRows || []).forEach(function (id) { if (id && oldIds.indexOf(id) < 0) oldIds.push(id); });
+    try {
+      const payload = await encryptJson({ v: 1, type: 'queue', rev: rev, updatedAt: updatedAt, by: 'app', items: S.items }, S.cryptoKey);
+      const row = await insertRow({ room_hash: S.roomHash, kind: 'queue', payload: payload, file_size: 0 });
+      S.queueRev = rev;
+      S.queueUpdatedAt = updatedAt;
+      S.queueRowId = (row && row.id) ? row.id : S.queueRowId;
+      S.queueDirty = false;
+      S.otherQueueRows = [];
+      persistQueue();
+      oldIds.forEach(function (id) { if (id && id !== S.queueRowId) deleteRow(id).catch(function () {}); });
+      updateConn();
+      return true;
+    } catch (e) {
+      S.queueDirty = true;
+      persistQueue();
+      updateConn();
+      return false;
+    } finally {
+      S.pushBusy = false;
+      if (S.pushAgain) { S.pushAgain = false; setTimeout(function () { if (S.loaded) pushQueue(); }, 60); }
+    }
+  }
+  function queueChanged() {
+    persistQueue();
+    renderQueue();
+    updateCounts();
+    updateConn();
+    pushQueue();
+  }
+  function completeItem(id) {
+    const idx = S.items.findIndex(function (x) { return x.id === id; });
+    if (idx < 0) return;
+    const item = S.items[idx];
+    S.items.splice(idx, 1);
+    queueChanged();
+    S.undoState = { item: item, index: idx };
+    clearTimeout(S.undoTimer);
+    const self = S.undoState;
+    S.undoTimer = setTimeout(function () { if (S.undoState === self) S.undoState = null; }, 6000);
+    toast('‘' + truncate(item.title, 20) + '’ 완료 처리했어요', 6000, '되돌리기', undoComplete);
+  }
+  function undoComplete() {
+    clearTimeout(S.undoTimer);
+    const st = S.undoState;
+    S.undoState = null;
+    if (!st) { hideToast(); return; }
+    const idx = Math.max(0, Math.min(st.index, S.items.length));
+    S.items.splice(idx, 0, st.item);
+    hideToast();
+    queueChanged();
+    toast('되돌렸어요', 1700);
+  }
+  function addItem(owner, title, memo, link) {
+    const item = cleanItem({ id: 'it-' + uuid().slice(0, 8), owner: owner, title: title, memo: memo, link: link, linkLabel: '', addedAt: Date.now() });
+    if (!item) return null;
+    S.items.unshift(item);
+    queueChanged();
+    return item;
+  }
+
+  /* ================= 수거(ack) ================= */
+  function latestAck() {
+    let best = null;
+    for (const a of S.acks) {
+      if (isNaN(a.upto)) continue;
+      if (!best || a.upto > best.upto) best = a;
+    }
+    return best;
+  }
+  function isCollected(m, ack) {
+    return !!(ack && m.createdAt && Date.parse(m.createdAt) <= ack.upto);
+  }
+
+  /* ================= 불러오기(pull) ================= */
+  async function pull() {
+    if (!S.cryptoKey || !S.roomHash) return false;
+    if (!navigator.onLine) { S.online = false; updateConn(); return false; }
+    try {
+      const rows = await fetchRows();
+      const serverMsgs = [];
+      const seen = new Set();
+      const acks = [];
+      const queues = [];
+      for (const row of rows) {
+        let p = null;
+        try { p = await decryptJson(row.payload, S.cryptoKey); } catch (e) { continue; }
+        if (!p || typeof p !== 'object') continue;
+        if (p.type === 'queue') {
+          const qitems = Array.isArray(p.items) ? p.items.map(cleanItem).filter(Boolean) : [];
+          queues.push({
+            rowId: row.id, rev: Number(p.rev) || 0, updatedAt: p.updatedAt || row.created_at,
+            createdAt: row.created_at, createdTs: Date.parse(row.created_at) || 0, by: p.by || '', items: qitems
+          });
+          continue;
+        }
+        if (row.kind === 'ack' || p.type === 'collected') {
+          const up = Date.parse(p.upto || '');
+          if (!isNaN(up)) acks.push({ rowId: row.id, upto: up, uptoIso: p.upto, by: p.by || '똑띠' });
+          continue;
+        }
+        const lid = String(p.cid || p.id || row.id);
+        if (seen.has(lid)) continue;              // 같은 cid 중복 행은 하나만 표시
+        seen.add(lid);
+        serverMsgs.push({
+          localId: lid,
+          id: row.id,
+          kind: row.kind === 'image' ? 'image' : (row.kind === 'file' ? 'file' : 'text'),
+          text: typeof p.text === 'string' ? p.text : '',
+          to: normOwner(p.to),
+          itemId: p.itemId ? String(p.itemId) : '',
+          itemTitle: typeof p.itemTitle === 'string' ? p.itemTitle : '',
+          name: p.name || '', mime: p.mime || '', size: Number(p.size) || 0,
+          ts: Number(p.ts) || Date.parse(row.created_at) || Date.now(),
+          createdAt: row.created_at,
+          filePath: row.file_path || null,
+          fileSize: Number(row.file_size) || 0,
+          status: 'saved'
+        });
+      }
+      // 아직 서버에 올라가지 못한 로컬 대기 말풍선은 그대로 유지
+      const pending = S.messages.filter(function (m) { return !m.id && !seen.has(m.localId); });
+      for (const m of pending) { if (m.status === 'sending') m.status = 'offline'; }
+      S.messages = serverMsgs.concat(pending);
+      S.messages.sort(function (a, b) { return msgTime(a) - msgTime(b); });
+      S.acks = acks;
+      // 서버에 올라간 첨부는 IndexedDB 대기본 정리
+      for (const lid of seen) {
+        const m = S.messages.find(function (x) { return x.localId === lid; });
+        if (m && m.id && (m.kind === 'image' || m.kind === 'file')) idbDel(lid);
+      }
+
+      // 확인 대기 큐 상태 합치기 — rev가 가장 높은 최신 행이 기준
+      queues.sort(function (a, b) { return (b.rev - a.rev) || (b.createdTs - a.createdTs); });
+      const sq = queues[0] || null;
+      if (sq) {
+        const localWins = (S.queueDirty && S.queueRev >= sq.rev) || (S.queueRev > sq.rev);
+        if (localWins) {
+          S.otherQueueRows = queues.map(function (q) { return q.rowId; });
+          if (!S.pushBusy) scheduleQueuePush();
+        } else {
+          S.items = sq.items;
+          S.queueRev = sq.rev;
+          S.queueUpdatedAt = sq.updatedAt;
+          S.queueRowId = sq.rowId;
+          S.queueDirty = false;
+          S.otherQueueRows = [];
+          persistQueue();
+          for (const q of queues) if (q.rowId !== sq.rowId) deleteRow(q.rowId).catch(function () {});
+        }
+      } else {
+        if (!S.queueReady) {
+          S.items = initialSeed();
+          S.queueRev = 0;
+          S.queueDirty = false;
+          S.queueRowId = null;
+          S.queueReady = true;
+          persistQueue();
+        }
+        if (!S.pushBusy) scheduleQueuePush();
+      }
+
+      S.dbError = false;
+      S.online = true;
+      persist();
+      render();
+      renderQueue();
+      updateCounts();
+      updateConn();
+      return true;
+    } catch (e) {
+      const msg = String((e && e.message) || '');
+      if (/^HTTP_/.test(msg)) S.dbError = true; else S.online = false;
+      updateConn();
+      return false;
+    }
+  }
+
+  /* ================= 보내기 ================= */
+  async function flushMessage(m) {
+    if (!m || m.id || !S.cryptoKey) return;
+    if (S.busy.has(m.localId)) return;
+    if (!navigator.onLine) { updateMsg(m.localId, { status: 'offline' }); render(); return; }
+    S.busy.add(m.localId);
+    updateMsg(m.localId, { status: 'sending' });
+    render();
+    try {
+      let filePath = m.filePath || null;
+      let fileSize = m.fileSize || 0;
+      if (m.kind === 'image' || m.kind === 'file') {
+        if (!filePath) {
+          const blob = await idbGet(m.localId);
+          if (!blob) throw new Error('MISSING_BLOB');
+          const buf = new Uint8Array(await blob.arrayBuffer());
+          const encBytes = await encryptBytes(buf, S.cryptoKey);
+          filePath = S.roomHash + '/' + m.localId + '.enc';
+          const up = await storagePut(filePath, new Blob([encBytes], { type: 'application/octet-stream' }));
+          if (!up.ok) throw new Error('STORAGE_' + up.status);
+          fileSize = encBytes.length;
+          updateMsg(m.localId, { filePath: filePath, fileSize: fileSize });
+        }
+      }
+      const pobj = { v: 1, cid: m.localId, type: m.kind, text: m.text || '', ts: m.ts, to: m.to || '똑띠' };
+      if (m.itemId || m.itemTitle) { pobj.itemId = m.itemId || ''; pobj.itemTitle = m.itemTitle || ''; }
+      if (m.kind !== 'text') { pobj.name = m.name; pobj.mime = m.mime; pobj.size = m.size; }
+      const payload = await encryptJson(pobj, S.cryptoKey);
+      const row = { room_hash: S.roomHash, kind: m.kind, payload: payload, file_size: fileSize || 0 };
+      if (filePath) row.file_path = filePath;
+      const saved = await insertRow(row);
+      S.busy.delete(m.localId);
+      updateMsg(m.localId, {
+        id: saved && saved.id ? saved.id : null,
+        createdAt: (saved && saved.created_at) || new Date().toISOString(),
+        status: 'saved'
+      });
+      if (m.kind !== 'text') {
+        // 로컬 미리보기 URL을 서버 경로 키로 옮겨 다시 받지 않게 함
+        if (m.kind === 'image' && filePath) {
+          const localUrl = S.blobUrls.get('local:' + m.localId);
+          if (localUrl) {
+            S.blobUrls.delete('local:' + m.localId);
+            if (!S.blobUrls.has('path:' + filePath)) S.blobUrls.set('path:' + filePath, localUrl);
+            else { try { URL.revokeObjectURL(localUrl); } catch (e) {} }
+          }
+        }
+        idbDel(m.localId);
+      }
+      persist();
+      render();
+      updateConn();
+    } catch (e) {
+      S.busy.delete(m.localId);
+      const msg = String((e && e.message) || '');
+      const offline = !navigator.onLine || /Failed to fetch|NetworkError|Load failed|fetch/i.test(msg);
+      updateMsg(m.localId, { status: offline ? 'offline' : 'failed' });
+      render();
+      updateConn();
+      if (!offline) toast('저장하지 못했어요. 말풍선의 ‘다시 시도’를 눌러 주세요.', 3200);
+    }
+  }
+
+  function retryPending() {
+    if (!navigator.onLine) return;
+    const list = S.messages.filter(function (m) { return !m.id && m.status === 'offline'; });
+    list.forEach(function (m) { flushMessage(m); });
+    if (S.queueDirty) pushQueue();
+  }
+
+  function sendTextMessage(text, to, ctx) {
+    const m = {
+      localId: uuid(), id: null, kind: 'text', text: text,
+      to: to, itemId: (ctx && ctx.itemId) || '', itemTitle: (ctx && ctx.itemTitle) || '',
+      name: '', mime: '', size: 0,
+      ts: Date.now(), createdAt: null, filePath: null, fileSize: 0,
+      status: navigator.onLine ? 'sending' : 'offline'
+    };
+    S.messages.push(m);
+    persist();
+    render();
+    scrollToBottom();
+    updateConn();
+    flushMessage(m);
+  }
+
+  async function sendFileMessage(file, text, to, ctx) {
+    if (file.size > CFG.maxFile) {
+      toast('“' + file.name + '”은(는) 50MB를 넘어 첨부할 수 없어요.', 3200);
+      return;
+    }
+    const isImage = /^image\//i.test(file.type || '');
+    const m = {
+      localId: uuid(), id: null, kind: isImage ? 'image' : 'file', text: text || '',
+      to: to, itemId: (ctx && ctx.itemId) || '', itemTitle: (ctx && ctx.itemTitle) || '',
+      name: file.name || (isImage ? '사진' : '파일'),
+      mime: file.type || 'application/octet-stream',
+      size: file.size || 0,
+      ts: Date.now(), createdAt: null, filePath: null, fileSize: 0,
+      status: navigator.onLine ? 'sending' : 'offline'
+    };
+    try {
+      await idbPut(m.localId, file);
+    } catch (e) { toast('첨부를 준비하지 못했어요.', 2800); return; }
+    if (isImage) {
+      const url = URL.createObjectURL(file);
+      S.blobUrls.set('local:' + m.localId, url);
+    }
+    S.messages.push(m);
+    persist();
+    render();
+    scrollToBottom();
+    updateConn();
+    flushMessage(m);
+  }
+
+  function send() {
+    if (!S.cryptoKey) return;
+    const input = $('input');
+    const text = cleanText(input.value);
+    const files = S.pendingFiles.slice();
+    if (!text && !files.length) return;
+    input.value = '';
+    autosize(input);
+    const to = OWNERS.indexOf(S.to) >= 0 ? S.to : '똑띠';
+    const ctx = S.itemCtx ? { itemId: S.itemCtx.id, itemTitle: S.itemCtx.title } : { itemId: '', itemTitle: '' };
+    if (files.length) {
+      S.pendingFiles = [];
+      renderAttachStrip();
+      files.forEach(function (pf, i) {
+        sendFileMessage(pf.file, i === 0 ? text : '', to, i === 0 ? ctx : { itemId: '', itemTitle: '' });
+      });
+    } else {
+      sendTextMessage(text, to, ctx);
+    }
+    if (S.itemCtx) { S.itemCtx = null; renderCtxBar(); }
+    updateSendBtn();
+  }
+
+  /* ================= 삭제 ================= */
+  function askDelete(m) {
+    S.confirmTarget = m;
+    $('confirmMsg').textContent = (m.kind !== 'text')
+      ? '이 말풍선과 저장된 첨부 파일을 삭제할까요? 되돌릴 수 없어요.'
+      : '이 말풍선을 삭제할까요? 되돌릴 수 없어요.';
+    $('confirmModal').hidden = false;
+  }
+  async function deleteMessage(m) {
+    if (m.id) {
+      if (!navigator.onLine) { toast('오프라인에서는 삭제할 수 없어요. 연결되면 다시 시도해 주세요.', 3000); return false; }
+      try {
+        await deleteRow(m.id);
+        if (m.filePath) {
+          const d = await storageDel(m.filePath);
+          if (!d.ok && d.status !== 404) toast('말풍선은 지웠지만 첨부 파일 정리에 실패했어요.', 3000);
+        }
+      } catch (e) {
+        console.error(e);
+        toast('삭제하지 못했어요. 연결을 확인하고 다시 시도해 주세요.', 3000);
+        return false;
+      }
+    } else {
+      await idbDel(m.localId);
+    }
+    const keys = ['local:' + m.localId];
+    if (m.filePath) keys.push('path:' + m.filePath);
+    keys.forEach(function (k) {
+      const u = S.blobUrls.get(k);
+      if (u) { try { URL.revokeObjectURL(u); } catch (e) {} S.blobUrls.delete(k); }
+    });
+    S.messages = S.messages.filter(function (x) { return x.localId !== m.localId; });
+    persist();
+    render();
+    updateConn();
+    toast('삭제했어요', 1600);
+    return true;
+  }
+
+  /* ================= 복사 ================= */
+  async function copyText(text) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch (e) { /* fallback */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed'; ta.style.opacity = '0'; ta.style.top = '0'; ta.style.left = '0';
+      document.body.appendChild(ta);
+      ta.select(); ta.setSelectionRange(0, text.length);
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch (e) { return false; }
+  }
+  function showCopyModal(text) {
+    $('copyArea').value = text;
+    $('copyModal').hidden = false;
+    setTimeout(function () { try { $('copyArea').focus(); $('copyArea').select(); } catch (e) {} }, 60);
+  }
+  function buildAllText() {
+    const msgs = S.messages.slice().sort(function (a, b) { return msgTime(a) - msgTime(b); });
+    const head = '[비서단 확인함 · 지시 채팅] ' + full(Date.now()) + ' (' + msgs.length + '건)';
+    const blocks = msgs.map(function (m) {
+      let body;
+      if (m.kind === 'text') {
+        body = m.text.replace(/\n/g, '\n  ');
+      } else {
+        body = (m.kind === 'image' ? '[사진] ' : '[파일] ') + m.name + (m.size ? ' (' + fmtSize(m.size) + ')' : '') +
+          (m.text ? '\n  ' + m.text.replace(/\n/g, '\n  ') : '');
+      }
+      const target = '→ ' + (m.to || '똑띠') + (m.itemTitle ? ' · ' + m.itemTitle : '');
+      return '[' + full(msgTime(m)) + ' ' + target + '] ' + body;
+    });
+    return head + '\n\n' + blocks.join('\n\n');
+  }
+  async function copyAll() {
+    if (!S.messages.length) { toast('복사할 말풍선이 없어요.', 1800); return; }
+    const text = buildAllText();
+    const ok = await copyText(text);
+    if (ok) toast('전체 복사했어요 (' + S.messages.length + '건)', 1800);
+    else showCopyModal(text);
+  }
+  async function copyOne(m) {
+    let text;
+    if (m.kind === 'text') text = m.text;
+    else text = (m.kind === 'image' ? '[사진] ' : '[파일] ') + m.name + (m.text ? '\n' + m.text : '');
+    const ok = await copyText(text);
+    if (ok) toast('복사했어요', 1500); else showCopyModal(text);
+  }
+
+  /* ================= 이미지·파일 ================= */
+  function blobKeyOf(m) { return m.filePath ? 'path:' + m.filePath : 'local:' + m.localId; }
+
+  function queueImage(m, imgEl, phEl) {
+    const key = blobKeyOf(m);
+    const cached = S.blobUrls.get(key);
+    if (cached) { imgEl.src = cached; imgEl.hidden = false; if (phEl) phEl.remove(); return; }
+    if (!m.filePath) { if (phEl) phEl.textContent = '사진을 불러올 수 없어요'; return; }
+    S.imgQueue.push({ m: m, key: key, imgEl: imgEl, phEl: phEl });
+    runImageQueue();
+  }
+  async function runImageQueue() {
+    if (S.imgBusy) return;
+    S.imgBusy = true;
+    while (S.imgQueue.length) {
+      const job = S.imgQueue.shift();
+      try {
+        let url = S.blobUrls.get(job.key);
+        if (!url) {
+          const res = await storageGet(job.m.filePath);
+          if (!res.ok) throw new Error('storage ' + res.status);
+          const bytes = await decryptBytes(new Uint8Array(await res.arrayBuffer()), S.cryptoKey);
+          url = URL.createObjectURL(new Blob([bytes], { type: job.m.mime || 'image/jpeg' }));
+          S.blobUrls.set(job.key, url);
+        }
+        if (job.imgEl.isConnected) { job.imgEl.src = url; job.imgEl.hidden = false; }
+        if (job.phEl && job.phEl.isConnected) job.phEl.remove();
+      } catch (e) {
+        if (job.phEl && job.phEl.isConnected) job.phEl.textContent = '사진을 불러올 수 없어요';
+      }
+    }
+    S.imgBusy = false;
+  }
+  async function getImageUrl(m) {
+    const key = blobKeyOf(m);
+    const cached = S.blobUrls.get(key);
+    if (cached) return cached;
+    if (!m.filePath) return null;
+    const res = await storageGet(m.filePath);
+    if (!res.ok) throw new Error('storage ' + res.status);
+    const bytes = await decryptBytes(new Uint8Array(await res.arrayBuffer()), S.cryptoKey);
+    const url = URL.createObjectURL(new Blob([bytes], { type: m.mime || 'image/jpeg' }));
+    S.blobUrls.set(key, url);
+    return url;
+  }
+  async function openLightboxFor(m) {
+    try {
+      const url = await getImageUrl(m);
+      if (!url) { toast('사진을 열 수 없어요.', 2000); return; }
+      S.lightbox = { url: url, name: m.name || '사진.jpg' };
+      $('lbImg').src = url;
+      $('lightbox').hidden = false;
+    } catch (e) { toast('사진을 열 수 없어요.', 2000); }
+  }
+  async function downloadMsg(m, btn) {
+    const old = btn.textContent;
+    btn.textContent = '여는 중…'; btn.disabled = true;
+    try {
+      let blob;
+      if (m.filePath) {
+        const cached = S.blobUrls.get(blobKeyOf(m));
+        if (cached) {
+          blob = await (await fetch(cached)).blob();
+        } else {
+          const res = await storageGet(m.filePath);
+          if (!res.ok) throw new Error('storage ' + res.status);
+          const bytes = await decryptBytes(new Uint8Array(await res.arrayBuffer()), S.cryptoKey);
+          blob = new Blob([bytes], { type: m.mime || 'application/octet-stream' });
+        }
+      } else {
+        const b = await idbGet(m.localId);
+        if (!b) throw new Error('missing');
+        blob = b;
+      }
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = m.name || 'file';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 60000);
+      btn.textContent = '저장됨 ✓';
+      setTimeout(function () { if (btn.isConnected) btn.textContent = old; }, 1500);
+    } catch (e) {
+      console.error(e);
+      toast('파일을 열지 못했어요. 잠시 뒤 다시 시도해 주세요.', 2600);
+      btn.textContent = old;
+    } finally { btn.disabled = false; }
+  }
+
+  /* ================= 그리기 — 확인 대기 ================= */
+  function updateCounts() {
+    const c = { all: S.items.length, '똑띠': 0, '단디': 0, '야무': 0 };
+    S.items.forEach(function (it) { if (c[it.owner] != null) c[it.owner]++; });
+    $('cntAll').textContent = c.all;
+    $('cntTtokti').textContent = c['똑띠'];
+    $('cntDandi').textContent = c['단디'];
+    $('cntYamu').textContent = c['야무'];
+    $('tabQueueN').textContent = c.all;
+    document.querySelectorAll('#ownerChips .chip').forEach(function (b) {
+      const on = b.dataset.filter === S.filter;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    updateConn();
+  }
+
+  function buildQueueEmpty() {
+    const wrap = document.createElement('div');
+    wrap.className = 'q-empty';
+    const img = document.createElement('img');
+    img.src = '/secretary-inbox/icons/icon-192.png?v=1.0';
+    img.alt = '';
+    img.width = 64; img.height = 64;
+    const t = document.createElement('p');
+    t.className = 'q-empty-title';
+    t.textContent = S.filter === 'all' ? '확인 대기 중인 항목이 없어요' : S.filter + '에게 맡긴 확인 대기가 없어요';
+    const s = document.createElement('p');
+    s.className = 'q-empty-sub';
+    s.textContent = '오른쪽 아래 ‘항목 추가’로 직접 더하거나, 지시 채팅에서 새로 남겨 보세요.';
+    wrap.appendChild(img); wrap.appendChild(t); wrap.appendChild(s);
+    return wrap;
+  }
+
+  function buildCard(it) {
+    const card = document.createElement('article');
+    card.className = 'card';
+    card.dataset.id = it.id;
+
+    const top = document.createElement('div');
+    top.className = 'card-top';
+    const badge = document.createElement('span');
+    badge.className = 'badge b-' + OWNER_CLS[it.owner];
+    const bd = document.createElement('i'); bd.className = 'bd';
+    badge.appendChild(bd);
+    badge.appendChild(document.createTextNode(it.owner));
+    top.appendChild(badge);
+
+    if (it.link) {
+      const a = document.createElement('a');
+      a.className = 'card-link';
+      a.href = it.link;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      let label = it.linkLabel;
+      if (!label) { try { label = new URL(it.link).hostname.replace(/^www\./, ''); } catch (e) { label = '링크'; } }
+      const sp = document.createElement('span'); sp.className = 'cl-text'; sp.textContent = label;
+      a.appendChild(sp);
+      a.insertAdjacentHTML('beforeend', '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7"/><path d="M9 7h8v8"/></svg>');
+      top.appendChild(a);
+    }
+    card.appendChild(top);
+
+    const h = document.createElement('h3');
+    h.className = 'card-title';
+    h.textContent = it.title;
+    card.appendChild(h);
+
+    if (it.memo) {
+      const p = document.createElement('p');
+      p.className = 'card-memo';
+      p.textContent = it.memo;
+      card.appendChild(p);
+    }
+
+    const acts = document.createElement('div');
+    acts.className = 'card-actions';
+    const go = document.createElement('button');
+    go.type = 'button';
+    go.className = 'cbtn go';
+    go.dataset.act = 'instruct';
+    go.innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.6a8.4 8.4 0 0 1-12.3 7.4L3 20.6l1.7-5.4A8.4 8.4 0 1 1 21 11.6z"/></svg><span>지시·자료 남기기</span>';
+    const done = document.createElement('button');
+    done.type = 'button';
+    done.className = 'cbtn done';
+    done.dataset.act = 'done';
+    done.innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg><span>완료 · 삭제</span>';
+    acts.appendChild(go); acts.appendChild(done);
+    card.appendChild(acts);
+    return card;
+  }
+
+  function renderQueue() {
+    const list = $('queueList');
+    if (!list) return;
+    const items = S.filter === 'all' ? S.items : S.items.filter(function (x) { return x.owner === S.filter; });
+    list.textContent = '';
+    if (!items.length) { list.appendChild(buildQueueEmpty()); return; }
+    items.forEach(function (it) { list.appendChild(buildCard(it)); });
+  }
+
+  /* ================= 그리기 — 지시 채팅 ================= */
+  function statusInfo(m, ack) {
+    if (m.status === 'saved') {
+      if (isCollected(m, ack)) return { text: '✓ 수거됨', cls: 'ok' };
+      return { text: '대기 중', cls: 'wait' };
+    }
+    if (m.status === 'sending') return { text: '전송 중…', cls: 'sending' };
+    if (m.status === 'offline') return { text: '오프라인 대기', cls: 'offline' };
+    if (m.status === 'failed') return { text: '저장 실패', cls: 'fail' };
+    return { text: '', cls: '' };
+  }
+
+  function buildEmpty() {
+    const wrap = document.createElement('div');
+    wrap.className = 'empty';
+    wrap.innerHTML =
+      '<span class="brand-ico brand-ico-lg" aria-hidden="true">' +
+      '<img src="/secretary-inbox/icons/icon-192.png?v=1.0" alt="" width="96" height="96"/>' +
+      '</span>' +
+      '<p class="e-title">비서단에게 남길 지시를<br>여기에 적어 두세요.</p>' +
+      '<p class="e-sub">보내는 즉시 암호화되어 저장되고, 똑띠가 확인해 전달합니다.</p>';
+    return wrap;
+  }
+
+  function buildMsgEl(m, ack) {
+    const el = document.createElement('div');
+    el.className = 'msg';
+    el.dataset.id = m.localId;
+
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+
+    // 머리말: 받는 비서 + 연결된 확인 대기 항목
+    const head = document.createElement('div');
+    head.className = 'bhead';
+    const to = OWNERS.indexOf(m.to) >= 0 ? m.to : '똑띠';
+    const tb = document.createElement('span');
+    tb.className = 'to-badge to-' + OWNER_CLS[to];
+    const bd = document.createElement('i'); bd.className = 'bd';
+    tb.appendChild(bd);
+    tb.appendChild(document.createTextNode('→ ' + to));
+    head.appendChild(tb);
+    if (m.itemTitle) {
+      const tag = document.createElement('span');
+      tag.className = 'item-tag';
+      tag.innerHTML = '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6.5l2.2 2.2L10 5"/><path d="M4 15.5l2.2 2.2L10 14"/><path d="M13 7h7"/><path d="M13 16h7"/></svg>';
+      const sp = document.createElement('span');
+      sp.textContent = m.itemTitle;
+      tag.appendChild(sp);
+      head.appendChild(tag);
+    }
+    bubble.appendChild(head);
+
+    if (m.kind === 'image') {
+      bubble.classList.add('media');
+      if (m.text) bubble.classList.add('has-text');
+      const btn = document.createElement('button');
+      btn.type = 'button'; btn.className = 'img-btn'; btn.dataset.act = 'open';
+      btn.setAttribute('aria-label', '사진 크게 보기');
+      const img = document.createElement('img');
+      img.alt = m.name || '첨부한 사진';
+      img.hidden = true;
+      img.decoding = 'async';
+      const ph = document.createElement('div');
+      ph.className = 'img-ph';
+      ph.textContent = '사진 불러오는 중…';
+      btn.appendChild(img); btn.appendChild(ph);
+      bubble.appendChild(btn);
+      queueImage(m, img, ph);
+    } else if (m.kind === 'file') {
+      bubble.classList.add('media');
+      if (m.text) bubble.classList.add('has-text');
+      const chip = document.createElement('div');
+      chip.className = 'file-chip';
+      const ico = document.createElement('span'); ico.className = 'file-ico'; ico.textContent = '📎'; ico.setAttribute('aria-hidden', 'true');
+      const meta = document.createElement('div'); meta.className = 'file-meta';
+      const nm = document.createElement('span'); nm.className = 'file-name'; nm.textContent = m.name || '파일';
+      const sz = document.createElement('span'); sz.className = 'file-size'; sz.textContent = fmtSize(m.size);
+      meta.appendChild(nm); meta.appendChild(sz);
+      const dl = document.createElement('button');
+      dl.type = 'button'; dl.className = 'file-dl'; dl.dataset.act = 'download'; dl.textContent = '받기';
+      chip.appendChild(ico); chip.appendChild(meta); chip.appendChild(dl);
+      bubble.appendChild(chip);
+    }
+
+    if (m.text) {
+      const p = document.createElement('p');
+      p.className = 'text';
+      p.textContent = m.text;
+      bubble.appendChild(p);
+    }
+    el.appendChild(bubble);
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const tm = document.createElement('span');
+    tm.className = 'time';
+    tm.textContent = fmtTime(msgTime(m));
+    meta.appendChild(tm);
+
+    const st = statusInfo(m, ack);
+    if (st.text) {
+      const s = document.createElement('span');
+      s.className = 'st ' + st.cls;
+      s.textContent = st.text;
+      meta.appendChild(s);
+    }
+    if (!m.id && m.status === 'failed') {
+      const rt = document.createElement('button');
+      rt.type = 'button'; rt.className = 'act retry'; rt.dataset.act = 'retry'; rt.textContent = '다시 시도';
+      meta.appendChild(rt);
+    }
+    const cp = document.createElement('button');
+    cp.type = 'button'; cp.className = 'act'; cp.dataset.act = 'copy'; cp.textContent = '복사';
+    cp.setAttribute('aria-label', '이 말풍선 복사');
+    meta.appendChild(cp);
+
+    const del = document.createElement('button');
+    del.type = 'button'; del.className = 'act del'; del.dataset.act = 'delete'; del.textContent = '삭제';
+    del.setAttribute('aria-label', '이 말풍선 삭제');
+    meta.appendChild(del);
+
+    el.appendChild(meta);
+    return el;
+  }
+
+  function render() {
+    const inner = $('chatInner');
+    if (!inner) return;
+    const ack = latestAck();
+    inner.textContent = '';
+    const msgs = S.messages.slice().sort(function (a, b) { return msgTime(a) - msgTime(b); });
+    if (!msgs.length) {
+      inner.appendChild(buildEmpty());
+      return;
+    }
+    let lastDay = '';
+    let dividerDone = false;
+    msgs.forEach(function (m, i) {
+      const t = msgTime(m);
+      const day = ymd(t);
+      if (day !== lastDay) {
+        lastDay = day;
+        const sep = document.createElement('div');
+        sep.className = 'day-sep';
+        sep.textContent = dayLabel(t);
+        inner.appendChild(sep);
+      }
+      inner.appendChild(buildMsgEl(m, ack));
+      if (ack && !dividerDone && isCollected(m, ack)) {
+        const next = msgs[i + 1];
+        if (!next || !isCollected(next, ack)) {
+          dividerDone = true;
+          const d = document.createElement('div');
+          d.className = 'ack-sep';
+          d.textContent = '✓ ' + (ack.by || '똑띠') + '가 ' + fmtTime(ack.upto) + '까지 수거했어요';
+          inner.appendChild(d);
+        }
+      }
+    });
+  }
+
+  function renderCtxBar() {
+    document.querySelectorAll('#rcptPills .rcpt').forEach(function (b) {
+      const on = b.dataset.to === S.to;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+    const chip = $('itemChip');
+    if (S.itemCtx) {
+      $('itemChipTitle').textContent = S.itemCtx.title;
+      chip.hidden = false;
+    } else {
+      $('itemChipTitle').textContent = '';
+      chip.hidden = true;
+    }
+  }
+
+  function updateConn() {
+    const dot = $('connDot');
+    const txt = $('connText');
+    if (!dot || !txt) return;
+    const n = S.items.length;
+    if (!S.online) {
+      dot.className = 'dot off';
+      txt.textContent = '오프라인 · 연결되면 자동 동기화';
+    } else if (S.dbError) {
+      dot.className = 'dot err';
+      txt.textContent = '저장소 연결 확인 필요';
+    } else if (S.queueDirty) {
+      dot.className = 'dot off';
+      txt.textContent = '확인 대기 ' + n + '건 · 동기화 대기';
+    } else {
+      dot.className = 'dot';
+      txt.textContent = '확인 대기 ' + n + '건 · 온라인';
+    }
+  }
+
+  function scrollToBottom() {
+    const chat = $('chat');
+    if (!chat) return;
+    requestAnimationFrame(function () { chat.scrollTop = chat.scrollHeight; });
+  }
+
+  /* ================= 화면 전환 ================= */
+  function setTab(tab) {
+    S.tab = (tab === 'chat') ? 'chat' : 'queue';
+    try { localStorage.setItem(CFG.tabLS, S.tab); } catch (e) {}
+    const q = $('tabQueue'), c = $('tabChat');
+    if (q && c) {
+      q.classList.toggle('on', S.tab === 'queue');
+      c.classList.toggle('on', S.tab === 'chat');
+      q.setAttribute('aria-selected', S.tab === 'queue' ? 'true' : 'false');
+      c.setAttribute('aria-selected', S.tab === 'chat' ? 'true' : 'false');
+    }
+    $('queueView').hidden = S.tab !== 'queue';
+    $('chatView').hidden = S.tab !== 'chat';
+    if (S.tab === 'chat') { render(); scrollToBottom(); }
+    else { renderQueue(); }
+  }
+
+  function startInstructionFromItem(id) {
+    const it = S.items.find(function (x) { return x.id === id; });
+    if (!it) return;
+    S.itemCtx = { id: it.id, title: it.title };
+    S.to = it.owner;
+    try { localStorage.setItem(CFG.toLS, S.to); } catch (e) {}
+    renderCtxBar();
+    setTab('chat');
+    setTimeout(function () { try { $('input').focus(); } catch (e) {} }, 70);
+  }
+
+  /* ================= 컴포저 ================= */
+  function autosize(el) {
+    el.style.height = 'auto';
+    el.style.height = Math.min(el.scrollHeight, 140) + 'px';
+  }
+  function updateSendBtn() {
+    const input = $('input');
+    const has = (cleanText(input.value).length > 0) || S.pendingFiles.length > 0;
+    $('btnSend').disabled = !has;
+  }
+  function addFiles(fileList) {
+    const files = Array.from(fileList || []);
+    for (const f of files) {
+      if (f.size > CFG.maxFile) { toast('“' + f.name + '”은(는) 50MB를 넘어 첨부할 수 없어요.', 3000); continue; }
+      const isImage = /^image\//i.test(f.type || '');
+      S.pendingFiles.push({ tmpId: uuid(), file: f, url: isImage ? URL.createObjectURL(f) : null });
+    }
+    renderAttachStrip();
+    updateSendBtn();
+  }
+  function renderAttachStrip() {
+    const strip = $('attachStrip');
+    strip.textContent = '';
+    if (!S.pendingFiles.length) { strip.hidden = true; return; }
+    strip.hidden = false;
+    S.pendingFiles.forEach(function (pf) {
+      const box = document.createElement('div');
+      box.className = 'att';
+      if (pf.url) {
+        const img = document.createElement('img');
+        img.className = 'att-thumb'; img.src = pf.url; img.alt = '';
+        box.appendChild(img);
+      } else {
+        const ico = document.createElement('span');
+        ico.className = 'att-ico'; ico.textContent = '📎'; ico.setAttribute('aria-hidden', 'true');
+        box.appendChild(ico);
+      }
+      const nm = document.createElement('span');
+      nm.className = 'att-name'; nm.textContent = pf.file.name;
+      box.appendChild(nm);
+      const rm = document.createElement('button');
+      rm.type = 'button'; rm.className = 'att-rm'; rm.textContent = '✕';
+      rm.setAttribute('aria-label', pf.file.name + ' 첨부 취소');
+      rm.addEventListener('click', function () {
+        if (pf.url) { try { URL.revokeObjectURL(pf.url); } catch (e) {} }
+        S.pendingFiles = S.pendingFiles.filter(function (x) { return x.tmpId !== pf.tmpId; });
+        renderAttachStrip();
+        updateSendBtn();
+      });
+      box.appendChild(rm);
+      strip.appendChild(box);
+    });
+  }
+
+  /* ================= 항목 추가 시트 ================= */
+  function applyAddOwner() {
+    document.querySelectorAll('#segOwner .seg-btn').forEach(function (b) {
+      const on = b.dataset.ownerOpt === S.addOwner;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+  }
+  function openAddModal() {
+    $('addErr').hidden = true;
+    $('addTitleInput').value = '';
+    $('addMemoInput').value = '';
+    $('addLinkInput').value = '';
+    S.addOwner = (S.filter !== 'all') ? S.filter : '똑띠';
+    applyAddOwner();
+    $('addModal').hidden = false;
+    setTimeout(function () { try { $('addTitleInput').focus(); } catch (e) {} }, 80);
+  }
+  function saveAdd() {
+    const title = $('addTitleInput').value.replace(/\s+/g, ' ').trim();
+    const memo = $('addMemoInput').value.replace(/\s+/g, ' ').trim();
+    const linkRaw = $('addLinkInput').value.trim();
+    const err = $('addErr');
+    err.hidden = true;
+    if (!title) { err.textContent = '제목을 입력해 주세요.'; err.hidden = false; return; }
+    if (linkRaw && !/^https?:\/\//i.test(linkRaw)) { err.textContent = '링크는 http:// 또는 https://로 시작해야 해요.'; err.hidden = false; return; }
+    const item = addItem(S.addOwner, title, memo, linkRaw);
+    if (!item) { err.textContent = '제목을 입력해 주세요.'; err.hidden = false; return; }
+    $('addModal').hidden = true;
+    if (S.filter !== 'all' && S.filter !== item.owner) S.filter = 'all';
+    renderQueue();
+    updateCounts();
+    const list = $('queueList');
+    if (list) list.scrollTop = 0;
+    toast('항목을 추가했어요', 1800);
+  }
+
+  /* ================= 테마·설정 ================= */
+  function applyTheme() {
+    const sysDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const dark = S.theme === 'dark' || (S.theme !== 'light' && sysDark);
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    document.querySelectorAll('#segTheme .seg-btn').forEach(function (b) {
+      b.classList.toggle('on', b.dataset.themeOpt === S.theme);
+    });
+  }
+  function applyEnter() {
+    document.querySelectorAll('#segEnter .seg-btn').forEach(function (b) {
+      b.classList.toggle('on', b.dataset.enterOpt === S.enter);
+    });
+  }
+  function loadSettings() {
+    try { S.theme = localStorage.getItem(CFG.themeLS) || 'auto'; } catch (e) { S.theme = 'auto'; }
+    if (['auto', 'light', 'dark'].indexOf(S.theme) < 0) S.theme = 'auto';
+    try { S.enter = localStorage.getItem(CFG.enterLS) || 'newline'; } catch (e) { S.enter = 'newline'; }
+    if (['newline', 'send'].indexOf(S.enter) < 0) S.enter = 'newline';
+    try { S.installDismissed = localStorage.getItem(CFG.installLS) === '1'; } catch (e) {}
+    try { S.to = normOwner(localStorage.getItem(CFG.toLS) || '똑띠'); } catch (e) { S.to = '똑띠'; }
+    try { S.tab = localStorage.getItem(CFG.tabLS) === 'chat' ? 'chat' : 'queue'; } catch (e) { S.tab = 'queue'; }
+    applyTheme();
+    applyEnter();
+    if (window.matchMedia) {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      if (mq.addEventListener) mq.addEventListener('change', function () { if (S.theme === 'auto') applyTheme(); });
+    }
+  }
+
+  /* ================= 설치(PWA) 배너 ================= */
+  function isStandalone() {
+    return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || window.navigator.standalone === true;
+  }
+  function showInstallBanner(mode) {
+    const b = $('installBanner');
+    if (!b || isStandalone()) return;
+    b.dataset.mode = mode;
+    if (mode === 'ios') {
+      $('installText').textContent = '공유 버튼을 누른 뒤 ‘홈 화면에 추가’를 선택하면 앱처럼 열려요.';
+      $('btnInstall').hidden = true;
+    } else {
+      $('installText').innerHTML = '홈 화면에 <strong>비서단 확인함</strong> 앱으로 설치해 두세요.';
+      $('btnInstall').hidden = false;
+    }
+    b.hidden = false;
+  }
+  function hideInstallBanner(remember) {
+    const b = $('installBanner');
+    if (b) b.hidden = true;
+    if (remember) { S.installDismissed = true; try { localStorage.setItem(CFG.installLS, '1'); } catch (e) {} }
+  }
+  function setupInstall() {
+    if (isStandalone()) return;
+    window.addEventListener('beforeinstallprompt', function (e) {
+      e.preventDefault();
+      S.installEvent = e;
+      S.installMode = 'android';
+      if (S.loaded && !S.installDismissed) showInstallBanner('android');
+    });
+    window.addEventListener('appinstalled', function () { S.installEvent = null; hideInstallBanner(true); });
+    const ua = navigator.userAgent || '';
+    if (/iphone|ipad|ipod/i.test(ua) && !S.installDismissed) {
+      S.installMode = 'ios';
+      if (S.loaded) showInstallBanner('ios');
+    }
+  }
+
+  /* ================= 키 없음 화면 ================= */
+  function showGate(errMsg) {
+    $('gate').hidden = false;
+    $('appbar').hidden = true;
+    $('tabs').hidden = true;
+    $('queueView').hidden = true;
+    $('chatView').hidden = true;
+    if (errMsg) {
+      const e = $('keyErr');
+      e.textContent = errMsg;
+      e.hidden = false;
+    }
+  }
+  async function saveKeyFromGate() {
+    const val = $('keyInput').value.trim();
+    const err = $('keyErr');
+    err.hidden = true;
+    if (!val) { err.textContent = '전용 키를 붙여넣어 주세요.'; err.hidden = false; return; }
+    let ok = false;
+    try { ok = await connect(val); } catch (e) { ok = false; }
+    if (!ok) {
+      err.textContent = '키가 올바르지 않아요. 전용 링크의 #key= 뒤 값을 그대로 붙여넣어 주세요.';
+      err.hidden = false;
+      return;
+    }
+    try { localStorage.setItem(CFG.keyLS, S.secret); } catch (e) {}
+    $('keyInput').value = '';
+    enterApp();
+  }
+
+  async function enterApp() {
+    $('gate').hidden = true;
+    $('appbar').hidden = false;
+    $('tabs').hidden = false;
+    S.loaded = true;
+    loadLocalData();
+    if (!loadLocalQueue()) {
+      S.items = initialSeed();
+      S.queueRev = 0;
+      S.queueDirty = false;
+      S.queueRowId = null;
+      S.queueReady = true;
+      persistQueue();
+    }
+    // 오프라인 대기 중인 첨부 복원 + 미리보기 URL
+    for (const m of S.messages) {
+      if (!m.id && (m.kind === 'image' || m.kind === 'file')) {
+        const blob = await idbGet(m.localId);
+        if (blob && m.kind === 'image') {
+          const url = URL.createObjectURL(blob);
+          S.blobUrls.set('local:' + m.localId, url);
+        }
+      }
+    }
+    applyTheme();
+    applyEnter();
+    renderCtxBar();
+    updateCounts();
+    setTab(S.tab);
+    renderQueue();
+    render();
+    updateConn();
+    scrollToBottom();
+    if (S.installMode && !S.installDismissed) showInstallBanner(S.installMode);
+    pull().then(function () { if (S.tab === 'chat') scrollToBottom(); });
+    startTimers();
+  }
+
+  function startTimers() {
+    if (!S.pollTimer) S.pollTimer = setInterval(function () { if (!document.hidden) pull(); }, CFG.pollMs);
+    if (!S.retryTimer) S.retryTimer = setInterval(function () { retryPending(); }, CFG.retryMs);
+  }
+
+  /* ================= 이벤트 ================= */
+  function bindEvents() {
+    const input = $('input');
+    input.addEventListener('input', function () { autosize(input); updateSendBtn(); });
+    input.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        if (S.enter === 'send') { e.preventDefault(); send(); }
+      }
+    });
+    $('btnSend').addEventListener('click', send);
+
+    $('fileInput').addEventListener('change', function (e) {
+      addFiles(e.target.files);
+      e.target.value = '';
+    });
+    // 모바일에서 붙여넣은 이미지·파일도 첨부할 수 있게
+    input.addEventListener('paste', function (e) {
+      const items = e.clipboardData && e.clipboardData.items;
+      if (!items) return;
+      const files = [];
+      for (const it of items) {
+        if (it.kind === 'file') {
+          const f = it.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length) { e.preventDefault(); addFiles(files); }
+    });
+
+    $('chatInner').addEventListener('click', function (e) {
+      const btn = e.target.closest('button[data-act]');
+      if (!btn) return;
+      const el = btn.closest('.msg');
+      if (!el) return;
+      const m = S.messages.find(function (x) { return x.localId === el.dataset.id; });
+      if (!m) return;
+      const act = btn.dataset.act;
+      if (act === 'copy') copyOne(m);
+      else if (act === 'delete') askDelete(m);
+      else if (act === 'retry') flushMessage(m);
+      else if (act === 'open') openLightboxFor(m);
+      else if (act === 'download') downloadMsg(m, btn);
+    });
+
+    // 화면 탭
+    $('tabQueue').addEventListener('click', function () { setTab('queue'); });
+    $('tabChat').addEventListener('click', function () { setTab('chat'); });
+
+    // 확인 대기: 필터 칩 · 카드 버튼 · 항목 추가
+    $('ownerChips').addEventListener('click', function (e) {
+      const chip = e.target.closest('.chip');
+      if (!chip) return;
+      S.filter = chip.dataset.filter || 'all';
+      const list = $('queueList');
+      if (list) list.scrollTop = 0;
+      updateCounts();
+      renderQueue();
+    });
+    $('queueList').addEventListener('click', function (e) {
+      const btn = e.target.closest('button[data-act]');
+      if (!btn) return;
+      const card = btn.closest('.card');
+      if (!card) return;
+      if (btn.dataset.act === 'instruct') startInstructionFromItem(card.dataset.id);
+      else if (btn.dataset.act === 'done') completeItem(card.dataset.id);
+    });
+    $('btnAdd').addEventListener('click', openAddModal);
+    document.querySelectorAll('#segOwner .seg-btn').forEach(function (b) {
+      b.addEventListener('click', function () {
+        S.addOwner = b.dataset.ownerOpt;
+        applyAddOwner();
+      });
+    });
+    $('btnAddSave').addEventListener('click', saveAdd);
+    ['addTitleInput', 'addMemoInput', 'addLinkInput'].forEach(function (id) {
+      $(id).addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' && id !== 'addMemoInput' && !e.isComposing) { e.preventDefault(); saveAdd(); }
+      });
+    });
+
+    // 받는 비서 · 연결 항목
+    $('rcptPills').addEventListener('click', function (e) {
+      const b = e.target.closest('.rcpt');
+      if (!b) return;
+      S.to = normOwner(b.dataset.to);
+      try { localStorage.setItem(CFG.toLS, S.to); } catch (e2) {}
+      renderCtxBar();
+    });
+    $('btnItemClear').addEventListener('click', function () {
+      S.itemCtx = null;
+      renderCtxBar();
+    });
+
+    // 토스트 되돌리기
+    $('toastAct').addEventListener('click', function () {
+      if (typeof S.toastAction === 'function') {
+        const fn = S.toastAction;
+        S.toastAction = null;
+        fn();
+      }
+    });
+
+    $('btnSettings').addEventListener('click', function () { $('settingsModal').hidden = false; });
+    $('btnCopyAll').addEventListener('click', copyAll);
+
+    document.querySelectorAll('#segTheme .seg-btn').forEach(function (b) {
+      b.addEventListener('click', function () {
+        S.theme = b.dataset.themeOpt;
+        try { localStorage.setItem(CFG.themeLS, S.theme); } catch (e) {}
+        applyTheme();
+      });
+    });
+    document.querySelectorAll('#segEnter .seg-btn').forEach(function (b) {
+      b.addEventListener('click', function () {
+        S.enter = b.dataset.enterOpt;
+        try { localStorage.setItem(CFG.enterLS, S.enter); } catch (e) {}
+        applyEnter();
+      });
+    });
+
+    document.querySelectorAll('.modal').forEach(function (modal) {
+      modal.addEventListener('click', function (e) { if (e.target === modal) modal.hidden = true; });
+      modal.querySelectorAll('[data-close]').forEach(function (b) {
+        b.addEventListener('click', function () { modal.hidden = true; });
+      });
+    });
+
+    $('btnConfirmNo').addEventListener('click', function () { $('confirmModal').hidden = true; S.confirmTarget = null; });
+    $('btnConfirmYes').addEventListener('click', function () {
+      $('confirmModal').hidden = true;
+      const m = S.confirmTarget; S.confirmTarget = null;
+      if (m) deleteMessage(m);
+    });
+
+    $('btnCopySelect').addEventListener('click', function () {
+      const ta = $('copyArea'); ta.focus(); ta.select();
+      try { document.execCommand('copy'); toast('복사했어요', 1400); } catch (e) {}
+    });
+
+    $('btnLbClose').addEventListener('click', function () { $('lightbox').hidden = true; S.lightbox = null; });
+    $('lightbox').addEventListener('click', function (e) { if (e.target === $('lightbox')) { $('lightbox').hidden = true; S.lightbox = null; } });
+    $('btnLbDownload').addEventListener('click', function () {
+      if (!S.lightbox) return;
+      const a = document.createElement('a');
+      a.href = S.lightbox.url; a.download = S.lightbox.name || 'photo.jpg';
+      document.body.appendChild(a); a.click(); a.remove();
+      toast('원본 저장을 시작했어요', 1500);
+    });
+
+    $('btnKeySave').addEventListener('click', saveKeyFromGate);
+    $('keyInput').addEventListener('keydown', function (e) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) saveKeyFromGate(); });
+
+    $('btnInstall').addEventListener('click', async function () {
+      const ev = S.installEvent;
+      if (!ev) { hideInstallBanner(false); return; }
+      try { await ev.prompt(); await (ev.userChoice || Promise.resolve()); } catch (e) {}
+      S.installEvent = null;
+      hideInstallBanner(false);
+    });
+    $('btnInstallClose').addEventListener('click', function () { hideInstallBanner(true); });
+
+    window.addEventListener('online', function () {
+      S.online = true;
+      updateConn();
+      pull().then(retryPending);
+    });
+    window.addEventListener('offline', function () {
+      S.online = false;
+      updateConn();
+    });
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && S.loaded) pull().then(retryPending);
+    });
+    window.addEventListener('keydown', function (e) {
+      if (e.key !== 'Escape') return;
+      if (!$('lightbox').hidden) { $('lightbox').hidden = true; S.lightbox = null; return; }
+      document.querySelectorAll('.modal').forEach(function (m) { m.hidden = true; });
+    });
+  }
+
+  /* ================= 시작 ================= */
+  function readHashKey() {
+    const h = location.hash || '';
+    if (h.length < 2) return '';
+    try {
+      const p = new URLSearchParams(h.slice(1));
+      return (p.get('key') || '').trim();
+    } catch (e) { return ''; }
+  }
+  function clearHash() {
+    try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+  }
+  function registerSW() {
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/secretary-inbox/sw.js', { scope: '/secretary-inbox/' }).catch(function () {});
+    }
+  }
+
+  async function boot() {
+    loadSettings();
+    setupInstall();
+    bindEvents();
+    registerSW();
+
+    const hashKey = readHashKey();
+    if (hashKey) { clearHash(); }
+    let secret = '';
+    try { secret = localStorage.getItem(CFG.keyLS) || ''; } catch (e) {}
+
+    if (hashKey) {
+      let ok = false;
+      try { ok = await connect(hashKey); } catch (e) { ok = false; }
+      if (ok) {
+        try { localStorage.setItem(CFG.keyLS, S.secret); } catch (e) {}
+        enterApp();
+        return;
+      }
+      if (!secret) { showGate('링크의 키가 올바르지 않아요. 전용 키를 아래에 붙여넣어 주세요.'); return; }
+    }
+    if (!secret) { showGate(); return; }
+    let ok = false;
+    try { ok = await connect(secret); } catch (e) { ok = false; }
+    if (!ok) { showGate('저장된 키가 올바르지 않아요. 전용 키를 다시 붙여넣어 주세요.'); return; }
+    enterApp();
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+  else boot();
+})();
