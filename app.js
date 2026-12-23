@@ -1512,6 +1512,7 @@
     clearDetailPending();
     const f = $('htmlFrame'); if (f) f.removeAttribute('srcdoc');
     S.detailTabsList = [];
+    renderQueue();   // 코멘트 배지 등 목록 카드를 최신 상태로
   }
   function syncDetailAfterPull() {
     if (!S.detailId) return;
