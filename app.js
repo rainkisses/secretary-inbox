@@ -1,9 +1,13 @@
-/* 靑林밀린업무방 v2.1 — 靑林컴퍼니 임시저장소.
+/* 靑林밀린업무방 v2.2 — 靑林컴퍼니 임시저장소.
  * 똑띠·단디·야무가 올린 확인 대기 항목(본문·HTML 미리보기·PDF·이미지·참고 링크)과
  * 항목 전용 코멘트·지시를 한곳에 모아 두는 종단간 암호화 확인함.
  * - 클라이언트에서 AES-GCM-256으로 암호화해 Supabase(bridge_messages / bridge-files)에 저장
- * - 지시 말풍선(kind text/image/file) · 수거 ack(kind ack) · 확인 대기 큐 상태(kind queue) 모두
- *   이 앱 전용 채널(room_hash = SHA-256("secretary-inbox-v1:" + secret)) 안에서만 오감
+ * - 지시 말풍선(kind text/image/file) · 수거 ack(kind ack) 는 이 앱 전용 채널
+ *   (room_hash = SHA-256("secretary-inbox-v1:" + secret)) 안에서만 오감
+ * - v2.2: 확인 대기 큐 상태(kind queue)는 비서별 독립 방 3개로 분리
+ *   (room_hash = SHA-256("secretary-inbox-v1:" + secret + ":queue:ttoktti|dandi|yamu"))
+ *   → 한 비서가 자기 큐를 올리거나 고칠 때 다른 비서의 큐 행은 건드리지 않는다.
+ *   → 화면에서는 3개 큐를 합쳐 한 목록(전체/똑띠/단디/야무)으로 보여 준다.
  * - 전용 키(secret, base64url 32바이트)는 최초 접속 URL의 #key= 프래그먼트로만 받아 localStorage에 저장
  * - 이 파일에는 secret을 절대 넣지 않는다.
  */
@@ -24,7 +28,8 @@
     retryMs: 12000,                // 오프라인 대기 재전송 주기
     keyLS: 'secretary_inbox_key_v1',
     dataLS: 'secretary_inbox_v1',
-    queueLS: 'secretary_inbox_queue_v1',
+    queueLS: 'secretary_inbox_queue_v1',    // v2.1 이전 단일 큐 (v2.2에서는 읽지 않음)
+    queuesLS: 'secretary_inbox_queues_v2',  // v2.2 비서별 독립 큐 상태
     themeLS: 'secretary_inbox_theme_v1',
     enterLS: 'secretary_inbox_enter_v1',
     installLS: 'secretary_inbox_install_v1',
@@ -36,6 +41,8 @@
 
   const OWNERS = ['똑띠', '단디', '야무'];
   const OWNER_CLS = { '똑띠': 'ttokti', '단디': 'dandi', '야무': 'yamu' };
+  const QUEUE_KEYS = { '똑띠': 'ttoktti', '단디': 'dandi', '야무': 'yamu' };
+  const QUEUE_SUFFIX = ':queue:';
   const OWNER_ALIAS = {
     '똑띠': '똑띠', 'ttokti': '똑띠', 'ttok': '똑띠', 'tokti': '똑띠',
     '단디': '단디', 'dandi': '단디', 'dd': '단디',
@@ -62,16 +69,7 @@
     to: '똑띠',
     itemCtx: null,
     addOwner: '똑띠',
-    queueRev: 0,
-    queueRowId: null,
-    queueUpdatedAt: null,
-    queueDirty: false,
-    queueReady: false,
-    queueVer: 0,            // 로컬 큐가 바뀔 때마다 +1
-    queuePushedVer: 0,      // 서버에 올라간 마지막 queueVer (-1 = 아직 안 올라간 씨앗)
-    otherQueueRows: [],
-    pushBusy: false,
-    pushAgain: false,
+    queues: null,           // 비서별 독립 큐 상태 { '똑띠': {...}, '단디': {...}, '야무': {...} }
     undoState: null,
     undo: null,
     pendingFiles: [],          // { tmpId, file, url }
@@ -100,8 +98,7 @@
     toastAction: null,
     undoTimer: null,
     pollTimer: null,
-    retryTimer: null,
-    pushTimer: null
+    retryTimer: null
   };
 
   /* ================= 유틸 ================= */
@@ -225,6 +222,12 @@
     S.cryptoKey = await crypto.subtle.importKey('raw', p.bytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
     S.secret = p.secret;
     S.roomHash = await sha256hex(CFG.roomPrefix + p.secret);
+    S.queues = {};
+    for (const o of OWNERS) {
+      const st = makeQueue(o);
+      st.roomHash = await sha256hex(CFG.roomPrefix + p.secret + QUEUE_SUFFIX + st.key);
+      S.queues[o] = st;
+    }
     return true;
   }
 
@@ -251,9 +254,9 @@
     if (!res.ok) throw new Error('DB_' + res.status);
     return true;
   }
-  async function fetchRows() {
+  async function fetchRoomRows(roomHash) {
     const url = CFG.url + '/rest/v1/' + CFG.table +
-      '?select=id,kind,payload,file_path,file_size,created_at&room_hash=eq.' + encodeURIComponent(S.roomHash) +
+      '?select=id,kind,payload,file_path,file_size,created_at&room_hash=eq.' + encodeURIComponent(roomHash) +
       '&order=created_at.asc&limit=' + CFG.limit;
     const res = await fetch(url, { headers: apiHeaders(), cache: 'no-store' });
     if (!res.ok) throw new Error('HTTP_' + res.status);
@@ -364,11 +367,48 @@
     return m;
   }
 
-  /* ================= 확인 대기 큐 ================= */
+  /* ================= 확인 대기 큐 (v2.2: 비서별 독립 큐 3개) ================= */
   // v2.0: 씨앗 항목을 앱 파일에 넣지 않는다 (공개 저장소에 실제 업무 내용이 평문으로 남지 않게).
-  // 큐는 암호화 저장소(Supabase · 이 방 전용 room_hash)에서만 읽는다.
+  // v2.2: 확인 대기 큐는 비서별 독립 방(room_hash = SHA-256("secretary-inbox-v1:" + secret + ":queue:" + key))
+  //       에 각각 저장한다. 한 비서의 큐를 올리거나 고칠 때 다른 비서의 큐 행은 건드리지 않는다.
+  //       지시 말풍선·수거 ack 는 기존 방(S.roomHash)을 그대로 쓴다.
   function initialSeed() { return []; }
 
+  function makeQueue(owner) {
+    return {
+      owner: owner, key: QUEUE_KEYS[owner], roomHash: '',
+      items: [], rev: 0, updatedAt: null, rowId: null,
+      dirty: false, ready: false, ver: 0, pushedVer: -1,
+      pushBusy: false, pushAgain: false, otherRows: [], timer: null
+    };
+  }
+  function queueOwnerOf(owner) {
+    return OWNERS.indexOf(owner) >= 0 ? owner : '똑띠';
+  }
+  function normalizeQueueItems(owner, rawItems) {
+    if (!Array.isArray(rawItems)) return [];
+    const out = [];
+    rawItems.forEach(function (x) {
+      const it = cleanItem(x);
+      if (it) { it.owner = owner; out.push(it); }
+    });
+    return out;
+  }
+  function mergeItems() {
+    if (!S.queues) { S.items = []; return; }
+    const tagged = [];
+    OWNERS.forEach(function (o, oi) {
+      const st = S.queues[o];
+      if (!st) return;
+      st.items.forEach(function (it, i) { tagged.push({ it: it, oi: oi, i: i }); });
+    });
+    tagged.sort(function (a, b) {
+      const d = (Number(b.it.addedAt) || 0) - (Number(a.it.addedAt) || 0);
+      if (d) return d;
+      return (a.oi - b.oi) || (a.i - b.i);
+    });
+    S.items = tagged.map(function (x) { return x.it; });
+  }
   function cleanLinks(raw) {
     const out = [], seen = new Set();
     if (!Array.isArray(raw)) return out;
@@ -427,89 +467,128 @@
       attachments: cleanAttachments(raw.attachments)
     };
   }
-  function loadLocalQueue() {
+  function loadLocalQueues() {
     try {
-      const raw = localStorage.getItem(CFG.queueLS);
-      if (!raw) return false;
-      const q = JSON.parse(raw);
-      if (!q || !Array.isArray(q.items)) return false;
-      S.items = q.items.map(cleanItem).filter(Boolean);
-      S.queueRev = Number(q.rev) || 0;
-      S.queueDirty = !!q.dirty;
-      S.queueUpdatedAt = q.updatedAt || null;
-      S.queueRowId = q.rowId || null;
-      S.queueReady = true;
-      S.queuePushedVer = (S.queueRev > 0) ? S.queueVer : -1;
-      return true;
+      const raw = localStorage.getItem(CFG.queuesLS);
+      if (!raw || !S.queues) return false;
+      const d = JSON.parse(raw);
+      if (!d || !d.queues) return false;
+      let any = false;
+      for (const o of OWNERS) {
+        const q = d.queues[o], st = S.queues[o];
+        if (!q || !st) continue;
+        st.items = normalizeQueueItems(o, q.items);
+        st.rev = Number(q.rev) || 0;
+        st.dirty = !!q.dirty;
+        st.updatedAt = q.updatedAt || null;
+        st.rowId = q.rowId || null;
+        st.ver = Number(q.ver) || 0;
+        st.ready = true;
+        st.pushedVer = (st.rev > 0 && !st.dirty) ? st.ver : -1;
+        any = true;
+      }
+      mergeItems();
+      return any;
     } catch (e) { return false; }
   }
-  function persistQueue() {
+  function persistQueues() {
     try {
-      localStorage.setItem(CFG.queueLS, JSON.stringify({
-        v: 1, items: S.items, rev: S.queueRev, dirty: S.queueDirty,
-        updatedAt: S.queueUpdatedAt, rowId: S.queueRowId
-      }));
+      if (!S.queues) return;
+      const out = { v: 2, queues: {} };
+      for (const o of OWNERS) {
+        const st = S.queues[o];
+        out.queues[o] = {
+          items: st.items, rev: st.rev, dirty: st.dirty,
+          updatedAt: st.updatedAt, rowId: st.rowId, ver: st.ver
+        };
+      }
+      localStorage.setItem(CFG.queuesLS, JSON.stringify(out));
     } catch (e) { /* ignore */ }
   }
-  function scheduleQueuePush() {
-    if (S.pushTimer) return;
-    S.pushTimer = setTimeout(function () {
-      S.pushTimer = null;
-      if (S.loaded && S.cryptoKey && (S.queueDirty || S.queuePushedVer !== S.queueVer)) pushQueue();
+  function scheduleQueuePush(owner) {
+    const st = S.queues && S.queues[owner];
+    if (!st || st.timer) return;
+    st.timer = setTimeout(function () {
+      st.timer = null;
+      if (S.loaded && S.cryptoKey && (st.dirty || st.pushedVer !== st.ver)) pushQueue(owner);
     }, 30);
   }
-  async function pushQueue() {
-    if (!S.cryptoKey || !S.queueReady) return false;
-    if (S.pushBusy) { S.pushAgain = true; return false; }
-    if (!navigator.onLine) { S.queueDirty = true; persistQueue(); updateConn(); return false; }
-    S.pushBusy = true;
-    const pushedVer = S.queueVer;
-    const rev = S.queueRev + 1;
+  async function pushQueue(owner) {
+    const st = S.queues && S.queues[owner];
+    if (!S.cryptoKey || !st || !st.ready || !st.roomHash) return false;
+    if (st.pushBusy) { st.pushAgain = true; return false; }
+    if (!navigator.onLine) { st.dirty = true; persistQueues(); updateConn(); return false; }
+    st.pushBusy = true;
+    const pushedVer = st.ver;
+    const rev = st.rev + 1;
     const updatedAt = new Date().toISOString();
     const oldIds = [];
-    if (S.queueRowId) oldIds.push(S.queueRowId);
-    (S.otherQueueRows || []).forEach(function (id) { if (id && oldIds.indexOf(id) < 0) oldIds.push(id); });
+    if (st.rowId) oldIds.push(st.rowId);
+    (st.otherRows || []).forEach(function (id) { if (id && oldIds.indexOf(id) < 0) oldIds.push(id); });
     try {
-      const payload = await encryptJson({ v: 1, type: 'queue', rev: rev, updatedAt: updatedAt, by: 'app', items: S.items }, S.cryptoKey);
-      const row = await insertRow({ room_hash: S.roomHash, kind: 'queue', payload: payload, file_size: 0 });
-      S.queueRev = rev;
-      S.queueUpdatedAt = updatedAt;
-      S.queueRowId = (row && row.id) ? row.id : S.queueRowId;
-      S.queueDirty = false;
-      S.queuePushedVer = pushedVer;
-      S.otherQueueRows = [];
-      persistQueue();
-      oldIds.forEach(function (id) { if (id && id !== S.queueRowId) deleteRow(id).catch(function () {}); });
+      const items = st.items.map(function (it) { return Object.assign({}, it, { owner: owner }); });
+      const payload = await encryptJson({
+        v: 2, type: 'queue', rev: rev, updatedAt: updatedAt, by: 'app', owner: st.key, items: items
+      }, S.cryptoKey);
+      const row = await insertRow({ room_hash: st.roomHash, kind: 'queue', payload: payload, file_size: 0 });
+      st.rev = rev;
+      st.updatedAt = updatedAt;
+      st.rowId = (row && row.id) ? row.id : st.rowId;
+      st.dirty = false;
+      st.pushedVer = pushedVer;
+      st.otherRows = [];
+      persistQueues();
+      oldIds.forEach(function (id) { if (id && id !== st.rowId) deleteRow(id).catch(function () {}); });
       updateConn();
       return true;
     } catch (e) {
-      S.queueDirty = true;
-      persistQueue();
+      st.dirty = true;
+      persistQueues();
       updateConn();
       return false;
     } finally {
-      S.pushBusy = false;
-      if (S.pushAgain) {
-        S.pushAgain = false;
+      st.pushBusy = false;
+      if (st.pushAgain) {
+        st.pushAgain = false;
         setTimeout(function () {
-          if (S.loaded && (S.queuePushedVer !== S.queueVer || S.queueDirty)) pushQueue();
+          if (S.loaded && (st.pushedVer !== st.ver || st.dirty)) pushQueue(owner);
         }, 60);
       }
     }
   }
-  function queueChanged() {
-    S.queueVer++;
-    persistQueue();
+  function queueChanged(owner) {
+    const o = queueOwnerOf(owner), st = S.queues && S.queues[o];
+    if (!st) return;
+    st.ver++;
+    mergeItems();
+    persistQueues();
     renderQueue();
     updateCounts();
     updateConn();
-    pushQueue();
+    pushQueue(o);
+  }
+  function anyQueueDirty() {
+    if (!S.queues) return false;
+    return OWNERS.some(function (o) {
+      const st = S.queues[o];
+      return !!(st && (st.dirty || (st.ready && st.pushedVer !== st.ver)));
+    });
   }
   function purgeAttachments(item) {
     if (!item || !item.attachments || !item.attachments.length) return;
-    if (!navigator.onLine || S.queueDirty || S.pushBusy) return;   // 서버 큐 반영이 확인되기 전에는 보관
+    const owner = queueOwnerOf(item.owner);
+    const st = S.queues && S.queues[owner];
+    if (!navigator.onLine || !st || st.dirty || st.pushBusy) return;   // 서버 큐 반영이 확인되기 전에는 보관
     item.attachments.forEach(function (a) {
       if (!a.storage_path) return;
+      // 다른 비서의 큐가 아직 같은 첨부를 가리키면 지우지 않는다
+      let used = false;
+      OWNERS.forEach(function (o) {
+        if (used) return;
+        const q = S.queues[o];
+        if (q.items.some(function (it) { return (it.attachments || []).some(function (x) { return x.storage_path === a.storage_path; }); })) used = true;
+      });
+      if (used) return;
       storageDel(a.storage_path).then(function (r) {
         if (r && (r.ok || r.status === 404)) {
           const c = S.attCache.get(a.storage_path);
@@ -520,36 +599,44 @@
     });
   }
   function completeItem(id) {
-    const idx = S.items.findIndex(function (x) { return x.id === id; });
+    const found = S.items.find(function (x) { return x.id === id; });
+    if (!found) return;
+    const owner = queueOwnerOf(found.owner);
+    const st = S.queues && S.queues[owner];
+    if (!st) return;
+    const idx = st.items.findIndex(function (x) { return x.id === id; });
     if (idx < 0) return;
-    const item = S.items[idx];
-    S.items.splice(idx, 1);
-    queueChanged();
+    const item = st.items.splice(idx, 1)[0];
+    queueChanged(owner);
     if (S.detailId === id) closeDetail();
-    S.undoState = { item: item, index: idx };
+    S.undoState = { item: item, index: idx, owner: owner };
     clearTimeout(S.undoTimer);
     const self = S.undoState;
     S.undoTimer = setTimeout(function () {
       if (S.undoState === self) { S.undoState = null; purgeAttachments(item); }
     }, 6000);
-    toast('‘' + truncate(item.title, 20) + '’ 완료 처리했어요', 6000, '되돌리기', undoComplete);
+    toast('\u2018' + truncate(item.title, 20) + '\u2019 완료 처리했어요', 6000, '되돌리기', undoComplete);
   }
   function undoComplete() {
     clearTimeout(S.undoTimer);
-    const st = S.undoState;
+    const ud = S.undoState;
     S.undoState = null;
+    if (!ud) { hideToast(); return; }
+    const st = S.queues && S.queues[ud.owner];
     if (!st) { hideToast(); return; }
-    const idx = Math.max(0, Math.min(st.index, S.items.length));
-    S.items.splice(idx, 0, st.item);
+    const idx = Math.max(0, Math.min(ud.index, st.items.length));
+    st.items.splice(idx, 0, ud.item);
     hideToast();
-    queueChanged();
+    queueChanged(ud.owner);
     toast('되돌렸어요', 1700);
   }
   function addItem(owner, title, memo, link) {
-    const item = cleanItem({ id: 'it-' + uuid().slice(0, 8), owner: owner, title: title, memo: memo, link: link, linkLabel: '', addedAt: Date.now() });
+    const o = queueOwnerOf(owner);
+    const item = cleanItem({ id: 'it-' + uuid().slice(0, 8), owner: o, title: title, memo: memo, link: link, linkLabel: '', addedAt: Date.now() });
     if (!item) return null;
-    S.items.unshift(item);
-    queueChanged();
+    item.owner = o;
+    S.queues[o].items.unshift(item);
+    queueChanged(o);
     return item;
   }
 
@@ -571,18 +658,21 @@
     if (!S.cryptoKey || !S.roomHash) return false;
     if (!navigator.onLine) { S.online = false; updateConn(); return false; }
     try {
-      const rows = await fetchRows();
+      const hashes = [S.roomHash].concat(OWNERS.map(function (o) { return S.queues[o].roomHash; }));
+      const groups = await Promise.all(hashes.map(function (h) { return fetchRoomRows(h); }));
+
       const serverMsgs = [];
       const seen = new Set();
       const acks = [];
-      const queues = [];
-      for (const row of rows) {
+      const legacyQueues = [];
+      // 1) 기존 방: 지시 말풍선 · ack · (마이그레이션 전) 단일 레거시 큐
+      for (const row of groups[0]) {
         let p = null;
         try { p = await decryptJson(row.payload, S.cryptoKey); } catch (e) { continue; }
         if (!p || typeof p !== 'object') continue;
         if (p.type === 'queue') {
           const qitems = Array.isArray(p.items) ? p.items.map(cleanItem).filter(Boolean) : [];
-          queues.push({
+          legacyQueues.push({
             rowId: row.id, rev: Number(p.rev) || 0, updatedAt: p.updatedAt || row.created_at,
             createdAt: row.created_at, createdTs: Date.parse(row.created_at) || 0, by: p.by || '', items: qitems
           });
@@ -624,38 +714,72 @@
         if (m && m.id && (m.kind === 'image' || m.kind === 'file')) idbDel(lid);
       }
 
-      // 확인 대기 큐 상태 합치기 — rev가 가장 높은 최신 행이 기준
-      queues.sort(function (a, b) { return (b.rev - a.rev) || (b.createdTs - a.createdTs); });
-      const sq = queues[0] || null;
-      if (sq) {
-        const localWins = (S.queueDirty && S.queueRev >= sq.rev) || (S.queueRev > sq.rev);
-        if (localWins) {
-          // 아직 못 올린 로컬 변경이 있거나 로컬이 더 최신. 올릴 변경이 남아 있을 때만 다시 올린다.
-          S.otherQueueRows = queues.map(function (q) { return q.rowId; }).filter(function (id) { return id !== S.queueRowId; });
-          if ((S.queueDirty || S.queuePushedVer !== S.queueVer) && !S.pushBusy) scheduleQueuePush();
-        } else {
-          S.items = sq.items;
-          S.queueRev = sq.rev;
-          S.queueUpdatedAt = sq.updatedAt;
-          S.queueRowId = sq.rowId;
-          S.queueDirty = false;
-          S.queuePushedVer = S.queueVer;
-          S.otherQueueRows = [];
-          persistQueue();
-          for (const q of queues) if (q.rowId !== sq.rowId) deleteRow(q.rowId).catch(function () {});
-        }
-      } else {
-        if (!S.queueReady) {
-          S.items = initialSeed();
-          S.queueRev = 0;
-          S.queueDirty = false;
-          S.queueRowId = null;
-          S.queueReady = true;
-          persistQueue();
-        }
-        // 서버에 큐 행이 하나도 없음: 빈 큐를 밀어 넣지 않고, 항목·변경이 생길 때(rev 1) 올라가게 둔다.
-        if (!S.queueDirty) { S.queuePushedVer = S.queueVer; persistQueue(); }
+      // 2) 비서별 독립 큐 방: 각 방에는 그 비서의 큐 행만 있다
+      legacyQueues.sort(function (a, b) { return (b.rev - a.rev) || (b.createdTs - a.createdTs); });
+      let legacySplit = null, legacyRev = 0, legacyUpdatedAt = null;
+      if (legacyQueues.length) {
+        const lq = legacyQueues[0];
+        legacyRev = lq.rev; legacyUpdatedAt = lq.updatedAt;
+        legacySplit = {};
+        OWNERS.forEach(function (o) { legacySplit[o] = []; });
+        lq.items.forEach(function (it) {
+          const o = OWNERS.indexOf(it.owner) >= 0 ? it.owner : '똑띠';
+          it.owner = o;
+          legacySplit[o].push(it);
+        });
       }
+      for (let oi = 0; oi < OWNERS.length; oi++) {
+        const o = OWNERS[oi];
+        const st = S.queues[o];
+        const qs = [];
+        for (const row of groups[oi + 1]) {
+          let p = null;
+          try { p = await decryptJson(row.payload, S.cryptoKey); } catch (e) { continue; }
+          if (!p || typeof p !== 'object' || p.type !== 'queue') continue;
+          qs.push({
+            rowId: row.id, rev: Number(p.rev) || 0, updatedAt: p.updatedAt || row.created_at,
+            createdAt: row.created_at, createdTs: Date.parse(row.created_at) || 0, by: p.by || '',
+            items: normalizeQueueItems(o, p.items)
+          });
+        }
+        qs.sort(function (a, b) { return (b.rev - a.rev) || (b.createdTs - a.createdTs); });
+        let sq = qs[0] || null;
+        let fromLegacy = false;
+        if (!sq && legacySplit) {
+          // v2.2 마이그레이션 전 과도기: 레거시 단일 큐를 비서별로 나눠 보여주기만 한다(쓰기는 자기 큐 방에 새 행으로)
+          sq = { rowId: null, rev: legacyRev, updatedAt: legacyUpdatedAt, items: legacySplit[o].slice() };
+          fromLegacy = true;
+        }
+        if (sq) {
+          const localWins = (st.dirty && st.rev >= sq.rev) || st.rev > sq.rev;
+          if (localWins) {
+            // 아직 못 올린 로컬 변경이 있거나 로컬이 더 최신. 올릴 변경이 남아 있을 때만 다시 올린다.
+            st.otherRows = qs.map(function (q) { return q.rowId; }).filter(function (id) { return id && id !== st.rowId; });
+            if ((st.dirty || st.pushedVer !== st.ver) && !st.pushBusy) scheduleQueuePush(o);
+          } else {
+            st.items = sq.items;
+            st.rev = sq.rev;
+            st.updatedAt = sq.updatedAt;
+            st.rowId = sq.rowId;
+            st.dirty = false;
+            st.pushedVer = st.ver;
+            st.ready = true;
+            st.otherRows = [];
+            if (!fromLegacy) qs.forEach(function (q) { if (q.rowId && q.rowId !== sq.rowId) deleteRow(q.rowId).catch(function () {}); });
+          }
+        } else {
+          if (!st.ready) {
+            st.items = initialSeed();
+            st.rev = 0; st.dirty = false; st.rowId = null; st.ready = true; st.pushedVer = st.ver;
+          } else if (!st.dirty) {
+            st.pushedVer = st.ver;
+          }
+          // 서버에 큐 행이 하나도 없으면 빈 큐를 밀어 넣지 않고, 항목·변경이 생길 때(rev 1) 올라가게 둔다.
+          if (st.dirty && !st.pushBusy) scheduleQueuePush(o);
+        }
+      }
+      mergeItems();
+      persistQueues();
 
       S.dbError = false;
       S.online = true;
@@ -741,7 +865,10 @@
     if (!navigator.onLine) return;
     const list = S.messages.filter(function (m) { return !m.id && m.status === 'offline'; });
     list.forEach(function (m) { flushMessage(m); });
-    if (S.queueDirty) pushQueue();
+    if (S.queues) OWNERS.forEach(function (o) {
+      const st = S.queues[o];
+      if (st && st.ready && (st.dirty || st.pushedVer !== st.ver)) pushQueue(o);
+    });
   }
 
   function sendTextMessage(text, to, ctx) {
@@ -1017,7 +1144,7 @@
     const wrap = document.createElement('div');
     wrap.className = 'q-empty';
     const img = document.createElement('img');
-    img.src = '/secretary-inbox/icons/icon-192.png?v=2.1';
+    img.src = '/secretary-inbox/icons/icon-192.png?v=2.2';
     img.alt = '';
     img.width = 64; img.height = 64;
     const t = document.createElement('p');
@@ -1171,7 +1298,7 @@
     wrap.className = 'empty';
     wrap.innerHTML =
       '<span class="brand-ico brand-ico-lg" aria-hidden="true">' +
-      '<img src="/secretary-inbox/icons/icon-192.png?v=2.1" alt="" width="96" height="96"/>' +
+      '<img src="/secretary-inbox/icons/icon-192.png?v=2.2" alt="" width="96" height="96"/>' +
       '</span>' +
       '<p class="e-title">비서단에게 남길 지시를<br>여기에 적어 두세요.</p>' +
       '<p class="e-sub">보내는 즉시 암호화되어 저장되고, 똑띠가 확인해 전달합니다.</p>';
@@ -1345,7 +1472,7 @@
     } else if (S.dbError) {
       dot.className = 'dot err';
       txt.textContent = '저장소 연결 확인 필요';
-    } else if (S.queueDirty) {
+    } else if (anyQueueDirty()) {
       dot.className = 'dot off';
       txt.textContent = '확인 대기 ' + n + '건 · 동기화 대기';
     } else {
@@ -2047,14 +2174,15 @@
     $('tabs').hidden = false;
     S.loaded = true;
     loadLocalData();
-    if (!loadLocalQueue()) {
-      S.items = initialSeed();
-      S.queueRev = 0;
-      S.queueDirty = false;
-      S.queueRowId = null;
-      S.queueReady = true;
-      S.queuePushedVer = -1;
-      persistQueue();
+    if (!loadLocalQueues()) {
+      for (const o of OWNERS) {
+        const st = S.queues[o];
+        st.items = initialSeed();
+        st.rev = 0; st.dirty = false; st.rowId = null; st.ready = true;
+        st.ver = 0; st.pushedVer = -1;
+      }
+      mergeItems();
+      persistQueues();
     }
     // 오프라인 대기 중인 첨부 복원 + 미리보기 URL
     for (const m of S.messages) {

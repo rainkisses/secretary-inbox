@@ -1,4 +1,4 @@
-# 靑林밀린업무방 (secretary-inbox) v2.1
+# 靑林밀린업무방 (secretary-inbox) v2.2
 
 **靑林컴퍼니 임시저장소** — 똑띠·단디·야무가 올린 **확인 대기 항목**과 그 항목의 **본문·HTML 미리보기·PDF·이미지·참고 링크**, 그리고 거기에 바로 남기는 **항목 전용 코멘트**를 한곳에 모아 두는 종단간 암호화 PWA입니다.
 
@@ -10,7 +10,7 @@
 
 ## 화면
 
-- **밀린 업무** — `전체` / `똑띠`(녹색 `#16A34A`·다크 `#22C55E`) / `단디`(레드 `#E11D48`·다크 `#F43F5E`) / `야무`(블랙&화이트 `#111827`·`#F8FAFC`, 다크에서는 반전) 필터 칩과 건수 배지, 항목 카드.
+- **밀린 업무** — `전체` / `똑띠`(녹색 `#16A34A`·다크 `#22C55E`) / `단디`(레드 `#E11D48`·다크 `#F43F5E`) / `야무`(블랙&화이트 `#111827`·`#F8FAFC`, 다크에서는 반전) 필터 칩과 건수 배지, 항목 카드. v2.2: 비서별 독립 큐 3개를 합쳐 보여 주고, 카드의 `완료 · 삭제`·`되돌리기`·`+ 항목 추가`는 그 담당 비서의 큐만 갱신합니다.
   - 카드에는 내용에 따라 **`본문 있음` / `HTML 미리보기` / `PDF` / `이미지 N장` / `파일 N` / `코멘트 N`** 배지가 붙습니다.
   - **카드를 탭하면 상세 보기 화면**이 열립니다. 카드 아래 `지시·자료 남기기`는 기존처럼 `지시 채팅`으로 넘어갑니다.
   - `완료 · 삭제`하면 목록에서 바로 빠지고, 암호화 저장소의 큐 상태도 함께 갱신됩니다. 6초 동안 `되돌리기`로 되살릴 수 있습니다.
@@ -25,15 +25,24 @@
 
 ## 데이터
 
-기존 개인 메신저(`브릿지`)가 쓰는 Supabase의 `bridge_messages` 테이블과 `bridge-files` 버킷을 그대로 쓰되, 전용 채널(`room_hash = SHA-256("secretary-inbox-v1:" + secret)`)로 완전히 분리되어 있습니다(v1.0과 같은 방 — 기존 키·링크 그대로). 전용 키는 이 저장소에 들어 있지 않습니다.
+기존 개인 메신저(`브릿지`)가 쓰는 Supabase의 `bridge_messages` 테이블과 `bridge-files` 버킷을 그대로 쓰되, 전용 채널로 완전히 분리되어 있습니다. 전용 키는 이 저장소에 들어 있지 않습니다.
+
+| 방 | `room_hash` | 쓰는 것 |
+| --- | --- | --- |
+| 기존 방 | `SHA-256("secretary-inbox-v1:" + secret)` | 지시·코멘트 말풍선(`text`/`image`/`file`), 수거 `ack` — v1.0과 같은 방(유지) |
+| 똑띠 큐 방 | `SHA-256("secretary-inbox-v1:" + secret + ":queue:ttoktti")` | 똑띠 확인 대기 큐(`kind='queue'`) |
+| 단디 큐 방 | `SHA-256("secretary-inbox-v1:" + secret + ":queue:dandi")` | 단디 확인 대기 큐(`kind='queue'`) |
+| 야무 큐 방 | `SHA-256("secretary-inbox-v1:" + secret + ":queue:yamu")` | 야무 확인 대기 큐(`kind='queue'`) |
+
+**v2.2: 비서별 독립 큐 3개** — 한 비서가 자기 큐를 올리거나 고칠 때 그 비서의 큐 방 행만 새 `rev`로 올리고 이전 행을 지웁니다. 다른 비서의 큐 방은 건드리지 않으므로 동시에 올려도 서로 덮어쓰지 않습니다. 주인님 브라우저는 같은 `#key=` 키로 네 방을 모두 복호화해 한 화면(`전체 / 똑띠 / 단디 / 야무`)에 합쳐 보여 줍니다(정렬: `addedAt` 내림차순, 같으면 똑띠→단디→야무·큐 안 순서). `완료 · 삭제`·`+ 항목 추가`·`되돌리기`는 그 항목 담당 비서의 큐만 갱신하고, 코멘트는 기존 방의 말풍선으로 저장되어 큐를 건드리지 않습니다. v2.1의 단일 큐(기존 방의 `kind='queue'`)는 v2.2 앱이 마이그레이션 전 과도기에 비서별로 나눠 읽을 수 있게 호환합니다.
 
 | `bridge_messages.kind` | payload(암호문) | 뜻 |
 | --- | --- | --- |
 | `text` / `image` / `file` | `{v:1, cid, type, text, ts, to, itemId?, itemTitle?, name?, mime?, size?}` | 지시·코멘트 말풍선 (`to` = 똑띠·단디·야무) |
 | `ack` | `{v:1, type:'collected', upto, by, ts}` | `upto` 이전 지시까지 수거됨 표시 |
-| `queue` | `{v:2, type:'queue', rev, updatedAt, by, items:[…]}` | 확인 대기 큐 상태 — `rev`가 가장 높은 행이 최신 |
+| `queue` | `{v:2, type:'queue', rev, updatedAt, by, owner, items:[…]}` | 그 비서의 확인 대기 큐 상태 — 그 큐 방에서 `rev`가 가장 높은 행이 최신 (`owner` = `ttoktti`/`dandi`/`yamu`) |
 
-큐 항목(v2.0):
+큐 항목(v2.0+):
 
 ```json
 {
@@ -43,14 +52,15 @@
   "links": [{ "url": "https://…", "label": "이름" }],
   "attachments": [{
     "id": "att-…", "name": "파일명.html", "mime": "text/html", "size": 12345,
-    "storage_path": "<room_hash>/att-….enc", "iv": "<base64 12바이트>",
+    "storage_path": "<큐 방 room_hash>/att-….enc", "iv": "<base64 12바이트>",
     "preview_type": "html|pdf|image|file"
   }]
 }
 ```
 
-- 첨부 파일은 `bridge-files/<room_hash>/att-….enc` 에 `iv(12바이트) ‖ AES-GCM 암호문` 으로 올라가고, 큐 JSON에는 위치·IV·크기만 둡니다. 앱은 그 자리에서 복호화해 미리보기·다운로드에 씁니다.
+- 첨부 파일은 `bridge-files/<큐 방 room_hash>/att-….enc` 에 `iv(12바이트) ‖ AES-GCM 암호문` 으로 올라가고, 큐 JSON에는 위치·IV·크기만 둡니다. 앱은 그 자리에서 복호화해 미리보기·다운로드에 씁니다. (v2.1에서 올린 기존 첨부는 기존 방 폴더 경로를 그대로 가리킵니다 — 앱·수거 스크립트 모두 기존 방 폴더와 큐 방 폴더를 함께 허용합니다.)
 - `body_md`는 200,000자, 첨부는 항목당 20개·`preview_type`은 `html`/`pdf`/`image`/`file`로 제한됩니다.
+- **한 큐는 한 비서 전용** — `collect.py push-queue --owner ttoktti|dandi|yamu`(기본 `ttoktti`)는 다른 비서의 `owner`가 적힌 항목을 거부합니다. `queue --owner …`로 한 큐, `queue --all`로 세 큐를 병합해 읽습니다.
 
 ## 파일
 
@@ -60,7 +70,7 @@
 | `style.css` | 테마·스타일 (한글 `word-break: keep-all`, 상세·마크다운·갤러리·스레드) |
 | `app.js` | 암호화·저장·큐 동기화·상세 보기·마크다운 렌더·스레드·UI 로직 |
 | `manifest.webmanifest` | PWA 매니페스트 (`靑林밀린업무방`, `/secretary-inbox/` 절대경로) |
-| `sw.js` | 서비스 워커 (`secretary-inbox-v2.1`, network-first `no-store`, `secretary-inbox-*` 캐시만 정리) |
+| `sw.js` | 서비스 워커 (`secretary-inbox-v2.2`, network-first `no-store`, `secretary-inbox-*` 캐시만 정리) |
 | `icons/` | 앱 아이콘 (`icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png`, `favicon-32.png`) — v2.1: 딥 포레스트~청록 배경·문서함 트레이·`靑林` 한자·똑띠(녹색)·단디(레드)·야무(블랙&화이트) 3색 점 (`work/secretary-inbox-tools/make_icons.py`) |
 
-수거·큐 동기화 스크립트(`collect.py`)와 비밀 설정은 워크스페이스에만 두고 저장소에 올리지 않습니다(`.gitignore`). `collect.py push-queue`는 `body_md`·`links`·`attachments`(로컬 파일을 AES-GCM-256으로 암호화해 `bridge-files`에 업로드)를 큐에 실을 수 있고, 큐에서 빠진 항목의 첨부는 더 이상 참조하지 않을 때만 정리합니다.
+수거·큐 동기화 스크립트(`collect.py`, v2.2)와 비밀 설정은 워크스페이스에만 두고 저장소에 올리지 않습니다(`.gitignore`). `collect.py push-queue --owner ttoktti|dandi|yamu`는 그 비서의 큐 방에만 `body_md`·`links`·`attachments`(로컬 파일을 AES-GCM-256으로 암호화해 `bridge-files`의 그 비서 큐 폴더에 업로드)를 실어 새 `rev` 행을 올리고, 그 비서 큐 방의 이전 큐 행만 정리합니다. 큐에서 빠진 항목의 첨부는 어느 방의 어떤 행도 더 이상 참조하지 않을 때만 정리합니다. 단디·야무가 직접 쓸 수 있는 최소 독립 업로드 가이드는 워크스페이스 `work/secretary-inbox-v22/agent-upload-guide.md`에 있습니다(저장소에 올리지 않음).

@@ -1,22 +1,22 @@
-/* 靑林밀린업무방(secretary-inbox) 서비스 워커 v2.1
- * - 캐시 이름: secretary-inbox-v2.1 (이 앱 전용 — 이전 v1.0 캐시는 activate 때 정리)
+/* 靑林밀린업무방(secretary-inbox) 서비스 워커 v2.2
+ * - 캐시 이름: secretary-inbox-v2.2 (이 앱 전용 — 이전 버전 캐시는 activate 때 정리)
  * - 앱 셸은 network-first(cache: 'no-store') → 항상 최신본, 오프라인일 때만 캐시
  * - activate 때 자기 캐시 prefix(secretary-inbox-*)만 정리 (다른 앱 캐시는 건드리지 않음)
  */
-const VERSION = 'secretary-inbox-v2.1';
+const VERSION = 'secretary-inbox-v2.2';
 const PREFIX = 'secretary-inbox-';
 const BASE = '/secretary-inbox/';
 const ASSETS = [
   BASE,
   BASE + 'index.html',
-  BASE + 'style.css?v=2.1',
-  BASE + 'app.js?v=2.1',
-  BASE + 'manifest.webmanifest?v=2.1',
-  BASE + 'icons/icon-192.png?v=2.1',
-  BASE + 'icons/icon-512.png?v=2.1',
-  BASE + 'icons/icon-maskable-512.png?v=2.1',
-  BASE + 'icons/apple-touch-icon.png?v=2.1',
-  BASE + 'icons/favicon-32.png?v=2.1'
+  BASE + 'style.css?v=2.2',
+  BASE + 'app.js?v=2.2',
+  BASE + 'manifest.webmanifest?v=2.2',
+  BASE + 'icons/icon-192.png?v=2.2',
+  BASE + 'icons/icon-512.png?v=2.2',
+  BASE + 'icons/icon-maskable-512.png?v=2.2',
+  BASE + 'icons/apple-touch-icon.png?v=2.2',
+  BASE + 'icons/favicon-32.png?v=2.2'
 ];
 
 self.addEventListener('install', (event) => {
