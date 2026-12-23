@@ -1,4 +1,4 @@
-/* 靑林밀린업무방 v2.3 — 靑林컴퍼니 임시저장소.
+/* 靑林밀린업무방 v2.3.1 — 靑林컴퍼니 임시저장소.
  * 똑띠·단디·야무가 올린 확인 대기 항목(본문·HTML 미리보기·PDF·이미지·참고 링크)과
  * 항목 전용 코멘트·지시를 한곳에 모아 두는 종단간 암호화 확인함.
  * - 클라이언트에서 AES-GCM-256으로 암호화해 Supabase(bridge_messages / bridge-files)에 저장
@@ -11,6 +11,11 @@
  * - v2.3: 20초 폴링은 실제로 바뀐 것(해시 시그니처)만 다시 그린다.
  *   → 열린 상세 화면·HTML 미리보기 iframe(srcdoc)·스크롤 위치를 재렌더로 건드리지 않는다.
  *   → 상세 코멘트는 새 코멘트만 아래에 이어 붙이고, 상세 스크롤·탭 위치는 다시 열 때 복원한다.
+ * - v2.3.1: 미전송 초안 실시간 자동 저장(localStorage)
+ *   → 상세 코멘트(항목 id별)와 지시 채팅(전역) 입력을 input 이벤트마다 즉시 저장(debounce 없음).
+ *   → 새로고침·새 탭·앱 재실행·Android Chrome 탭 메모리 해제 뒤에도 다시 열면 초안이 그대로 복원되고,
+ *     textarea 높이도 내용에 맞춰 다시 조절한다.
+ *   → 초안은 서버 전송이 실제로 성공(flushMessage 저장 완료)했을 때만 지운다.
  * - 전용 키(secret, base64url 32바이트)는 최초 접속 URL의 #key= 프래그먼트로만 받아 localStorage에 저장
  * - 이 파일에는 secret을 절대 넣지 않는다.
  */
@@ -39,6 +44,8 @@
     tabLS: 'secretary_inbox_tab_v1',
     toLS: 'secretary_inbox_to_v1',
     detailPosSS: 'secretary_inbox_detail_pos_v1',   // v2.3: 항목별 상세 스크롤·탭 위치 (sessionStorage)
+    draftChatLS: 'secretary_inbox_draft_chat_v1',   // v2.3.1: 지시 채팅 미전송 초안 (localStorage)
+    draftItemLS: 'secretary_inbox_draft_item_v1:',  // v2.3.1: 항목 코멘트 미전송 초안 — 키 뒤에 itemId (localStorage)
     idbName: 'secretary-inbox-v1',
     idbStore: 'outbox'
   };
@@ -365,6 +372,9 @@
       createdAt: m.createdAt || null,
       filePath: m.filePath || null,
       fileSize: Number(m.fileSize) || 0,
+      // v2.3.1: 이 말풍선이 어느 입력창의 초안에서 보내졌는지('chat' | 'item:<id>')와 보낸 원문
+      draftTarget: (m.draftTarget === 'chat' || /^item:.+/.test(String(m.draftTarget || ''))) ? m.draftTarget : '',
+      draftRaw: typeof m.draftRaw === 'string' ? m.draftRaw : '',
       status: m.status || (m.id ? 'saved' : 'offline')
     };
     if (!o.id && o.status === 'sending') o.status = 'offline';   // 새로고침으로 끊긴 전송은 다시 대기
@@ -391,6 +401,85 @@
     for (const k in patch) m[k] = patch[k];
     persist();
     return m;
+  }
+
+  /* ================= v2.3.1: 미전송 초안 자동 저장 (localStorage) ================= */
+  // 입력창에 타이핑한 텍스트를 input 이벤트마다 즉시 localStorage에 저장해 두고,
+  // 새로고침·새 탭·앱 재실행·탭 메모리 해제 뒤에도 해당 항목/채팅을 열면 그대로 되살린다.
+  // 초안은 서버 전송이 실제로 성공(flushMessage 저장 완료)했을 때만 지운다.
+  function draftGetChat() {
+    try { return localStorage.getItem(CFG.draftChatLS) || ''; } catch (e) { return ''; }
+  }
+  function draftSetChat(raw) {
+    try {
+      if (raw) localStorage.setItem(CFG.draftChatLS, raw);
+      else localStorage.removeItem(CFG.draftChatLS);
+    } catch (e) { /* 저장 공간 부족 등은 조용히 무시 */ }
+  }
+  function draftGetItem(id) {
+    if (!id) return '';
+    try { return localStorage.getItem(CFG.draftItemLS + id) || ''; } catch (e) { return ''; }
+  }
+  function draftSetItem(id, raw) {
+    if (!id) return;
+    try {
+      if (raw) localStorage.setItem(CFG.draftItemLS + id, raw);
+      else localStorage.removeItem(CFG.draftItemLS + id);
+    } catch (e) { /* ignore */ }
+  }
+  function draftTargetOfMsg(m) { return (m && m.draftTarget) ? m.draftTarget : ''; }
+  // 같은 대상에 같은 글이 아직 전송 대기(미저장 말풍선)로 남아 있으면 입력창에 다시 채우지 않는다.
+  function draftPendingSame(target, raw) {
+    const text = cleanText(raw || '');
+    if (!text) return false;
+    return S.messages.some(function (m) {
+      if (m.id || m.status === 'saved') return false;
+      if (draftTargetOfMsg(m) === target) return m.text === text;
+      if (draftTargetOfMsg(m)) return false;
+      // v2.3.1 이전에 만들어진 대기 말풍선은 대상 표시가 없다 — itemId로 짐작한다.
+      if (target === 'chat') return !m.itemId && m.text === text;
+      return target.indexOf('item:') === 0 && m.itemId === target.slice(5) && m.text === text;
+    });
+  }
+  // 전송 성공: 보낸 원문이 그대로 남아 있는 초안만 지운다(그 사이 새로 입력한 글은 지우지 않음).
+  function draftSettleSent(m) {
+    if (!m) return;
+    const target = draftTargetOfMsg(m);
+    if (!target) return;
+    const rawSent = String(m.draftRaw == null ? '' : m.draftRaw);
+    if (!rawSent) return;
+    if (target === 'chat') {
+      if (draftGetChat() === rawSent) draftSetChat('');
+    } else if (target.indexOf('item:') === 0) {
+      const id = target.slice(5);
+      if (draftGetItem(id) === rawSent) draftSetItem(id, '');
+    }
+  }
+  // 앱 전환·탭 숨김·페이지 이탈 때 현재 입력창 값을 한 번 더 확실히 저장한다.
+  function captureDrafts() {
+    if (!S.loaded) return;   // 아직 앱이 열리기 전(게이트 화면)에는 저장된 초안을 건드리지 않는다
+    const ci = $('input');
+    if (ci) {
+      if (ci.value) draftSetChat(ci.value);
+      else if (!draftPendingSame('chat', draftGetChat())) draftSetChat('');
+    }
+    const dv = $('detailView');
+    const di = $('dInput');
+    if (S.detailId && di && dv && !dv.hidden) {
+      const target = 'item:' + S.detailId;
+      if (di.value) draftSetItem(S.detailId, di.value);
+      else if (!draftPendingSame(target, draftGetItem(S.detailId))) draftSetItem(S.detailId, '');
+    }
+  }
+  function restoreChatDraft() {
+    const input = $('input');
+    if (!input) return;
+    if (!input.value) {
+      const raw = draftGetChat();
+      if (raw && !draftPendingSame('chat', raw)) input.value = raw;
+    }
+    autosize(input);
+    updateSendBtn();
   }
 
   /* ================= 확인 대기 큐 (v2.2: 비서별 독립 큐 3개) ================= */
@@ -918,6 +1007,7 @@
         createdAt: (saved && saved.created_at) || new Date().toISOString(),
         status: 'saved'
       });
+      draftSettleSent(m);   // v2.3.1: 전송 성공 시에만 해당 초안 삭제
       if (m.kind !== 'text') {
         // 로컬 미리보기 URL을 서버 경로 키로 옮겨 다시 받지 않게 함
         if (m.kind === 'image' && filePath) {
@@ -958,6 +1048,7 @@
     const m = {
       localId: uuid(), id: null, kind: 'text', text: text,
       to: to, itemId: (ctx && ctx.itemId) || '', itemTitle: (ctx && ctx.itemTitle) || '',
+      draftTarget: (ctx && ctx.draftTarget) || '', draftRaw: (ctx && ctx.draftRaw) || '',
       name: '', mime: '', size: 0,
       ts: Date.now(), createdAt: null, filePath: null, fileSize: 0,
       status: navigator.onLine ? 'sending' : 'offline'
@@ -979,6 +1070,7 @@
     const m = {
       localId: uuid(), id: null, kind: isImage ? 'image' : 'file', text: text || '',
       to: to, itemId: (ctx && ctx.itemId) || '', itemTitle: (ctx && ctx.itemTitle) || '',
+      draftTarget: (ctx && ctx.draftTarget) || '', draftRaw: (ctx && ctx.draftRaw) || '',
       name: file.name || (isImage ? '사진' : '파일'),
       mime: file.type || 'application/octet-stream',
       size: file.size || 0,
@@ -1003,13 +1095,17 @@
   function send() {
     if (!S.cryptoKey) return;
     const input = $('input');
-    const text = cleanText(input.value);
+    const rawText = input.value;
+    const text = cleanText(rawText);
     const files = S.pendingFiles.slice();
     if (!text && !files.length) return;
     input.value = '';
     autosize(input);
     const to = OWNERS.indexOf(S.to) >= 0 ? S.to : '똑띠';
-    const ctx = S.itemCtx ? { itemId: S.itemCtx.id, itemTitle: S.itemCtx.title } : { itemId: '', itemTitle: '' };
+    const ctx = S.itemCtx
+      ? { itemId: S.itemCtx.id, itemTitle: S.itemCtx.title, draftTarget: 'chat', draftRaw: rawText }
+      : { itemId: '', itemTitle: '', draftTarget: 'chat', draftRaw: rawText };
+    // v2.3.1: 초안은 여기서 지우지 않는다 — flushMessage 저장 성공 때만 정리(draftSettleSent).
     if (files.length) {
       S.pendingFiles = [];
       renderAttachStrip();
@@ -1047,6 +1143,11 @@
       }
     } else {
       await idbDel(m.localId);
+      // v2.3.1: 전송 전 대기 말풍선을 지우면 그 말풍선에 묶여 있던 초안도 함께 정리
+      if (m.draftTarget && m.draftRaw) {
+        if (m.draftTarget === 'chat' && draftGetChat() === m.draftRaw) draftSetChat('');
+        else if (m.draftTarget.indexOf('item:') === 0 && draftGetItem(m.draftTarget.slice(5)) === m.draftRaw) draftSetItem(m.draftTarget.slice(5), '');
+      }
     }
     const keys = ['local:' + m.localId];
     if (m.filePath) keys.push('path:' + m.filePath);
@@ -1227,7 +1328,7 @@
     const wrap = document.createElement('div');
     wrap.className = 'q-empty';
     const img = document.createElement('img');
-    img.src = '/secretary-inbox/icons/icon-192.png?v=2.3';
+    img.src = '/secretary-inbox/icons/icon-192.png?v=2.3.1';
     img.alt = '';
     img.width = 64; img.height = 64;
     const t = document.createElement('p');
@@ -1383,7 +1484,7 @@
     wrap.className = 'empty';
     wrap.innerHTML =
       '<span class="brand-ico brand-ico-lg" aria-hidden="true">' +
-      '<img src="/secretary-inbox/icons/icon-192.png?v=2.3" alt="" width="96" height="96"/>' +
+      '<img src="/secretary-inbox/icons/icon-192.png?v=2.3.1" alt="" width="96" height="96"/>' +
       '</span>' +
       '<p class="e-title">비서단에게 남길 지시를<br>여기에 적어 두세요.</p>' +
       '<p class="e-sub">보내는 즉시 암호화되어 저장되고, 똑띠가 확인해 전달합니다.</p>';
@@ -1783,6 +1884,13 @@
     $('detailView').hidden = false;
     fillDetail(it, false);
     syncDetailThread(true);
+    // v2.3.1: 이 항목에 저장해 둔 미전송 초안 복원(초안이 없으면 빈 값으로). 높이도 내용에 맞게 조정
+    const dInput = $('dInput');
+    if (dInput) {
+      const raw = draftGetItem(id);
+      dInput.value = (raw && !draftPendingSame('item:' + id, raw)) ? raw : '';
+      detailAutosize(dInput);
+    }
     updateDetailSend();
     const sc = $('detailScroll');
     if (sc) sc.scrollTop = S.detailScrollY;
@@ -2136,6 +2244,7 @@
   }
   function detailAutosize(el) {
     el.style.height = 'auto';
+    if (!el.scrollHeight) return;   // 숨겨진 동안에는 높이를 계산할 수 없으니 건너뛴다
     el.style.height = Math.min(el.scrollHeight, 140) + 'px';
   }
   function updateDetailSend() {
@@ -2198,13 +2307,15 @@
     const it = detailItem();
     if (!it) return;
     const input = $('dInput');
-    const text = cleanText(input.value);
+    const rawText = input.value;
+    const text = cleanText(rawText);
     const files = S.detailPending.slice();
     if (!text && !files.length) return;
     input.value = '';
     detailAutosize(input);
     const to = OWNERS.indexOf(it.owner) >= 0 ? it.owner : '똑띠';
-    const ctx = { itemId: it.id, itemTitle: it.title };
+    const ctx = { itemId: it.id, itemTitle: it.title, draftTarget: 'item:' + it.id, draftRaw: rawText };
+    // v2.3.1: 초안은 여기서 지우지 않는다 — flushMessage 저장 성공 때만 정리(draftSettleSent).
     if (files.length) {
       S.detailPending = [];
       renderDetailAttachStrip();
@@ -2231,7 +2342,12 @@
     }
     $('queueView').hidden = S.tab !== 'queue';
     $('chatView').hidden = S.tab !== 'chat';
-    if (S.tab === 'chat') { render(); scrollToBottom(); }
+    if (S.tab === 'chat') {
+      render();
+      const ci = $('input');
+      if (ci) autosize(ci);   // v2.3.1: 숨은 동안 되살린 초안 높이를 보이게 된 지금 맞춘다
+      scrollToBottom();
+    }
     else { renderQueue(); }
   }
 
@@ -2249,6 +2365,7 @@
   /* ================= 컴포저 ================= */
   function autosize(el) {
     el.style.height = 'auto';
+    if (!el.scrollHeight) return;   // 숨겨진 동안에는 높이를 계산할 수 없으니 건너뛴다
     el.style.height = Math.min(el.scrollHeight, 140) + 'px';
   }
   function updateSendBtn() {
@@ -2470,6 +2587,7 @@
     renderCtxBar();
     updateCounts();
     setTab(S.tab);
+    restoreChatDraft();   // v2.3.1: 저장해 둔 지시 채팅 초안 복원
     renderQueue();
     render();
     updateConn();
@@ -2492,7 +2610,7 @@
   /* ================= 이벤트 ================= */
   function bindEvents() {
     const input = $('input');
-    input.addEventListener('input', function () { autosize(input); updateSendBtn(); });
+    input.addEventListener('input', function () { autosize(input); updateSendBtn(); draftSetChat(input.value); });
     input.addEventListener('keydown', function (e) {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         if (S.enter === 'send') { e.preventDefault(); send(); }
@@ -2692,7 +2810,7 @@
     });
 
     const dInput = $('dInput');
-    dInput.addEventListener('input', function () { detailAutosize(dInput); updateDetailSend(); });
+    dInput.addEventListener('input', function () { detailAutosize(dInput); updateDetailSend(); if (S.detailId) draftSetItem(S.detailId, dInput.value); });
     dInput.addEventListener('keydown', function (e) {
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         if (S.enter === 'send') { e.preventDefault(); detailSend(); }
@@ -2747,6 +2865,7 @@
     // v2.3: 백그라운드일 때 폴링을 멈추고, 포그라운드 복귀 시 조용히 1회 갱신 + 화면 복구 점검
     document.addEventListener('visibilitychange', function () {
       if (document.hidden) {
+        captureDrafts();   // v2.3.1: 다른 앱으로 전환하기 직전 초안을 한 번 더 저장
         stopTimers();
         return;
       }
@@ -2766,6 +2885,9 @@
         safeBoot();
       }
     });
+    // v2.3.1: 페이지를 떠나기 직전(새로고침·탭 닫기·앱 재실행) 현재 입력값을 확실히 저장
+    window.addEventListener('pagehide', function () { captureDrafts(); });
+    window.addEventListener('beforeunload', function () { captureDrafts(); });
     window.addEventListener('keydown', function (e) {
       if (e.key !== 'Escape') return;
       if (!$('lightbox').hidden) { $('lightbox').hidden = true; S.lightbox = null; return; }

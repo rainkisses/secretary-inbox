@@ -1,4 +1,4 @@
-# 靑林밀린업무방 (secretary-inbox) v2.3
+# 靑林밀린업무방 (secretary-inbox) v2.3.1
 
 **靑林컴퍼니 임시저장소** — 똑띠·단디·야무가 올린 **확인 대기 항목**과 그 항목의 **본문·HTML 미리보기·PDF·이미지·참고 링크**, 그리고 거기에 바로 남기는 **항목 전용 코멘트**를 한곳에 모아 두는 종단간 암호화 PWA입니다.
 
@@ -70,10 +70,17 @@
 | `style.css` | 테마·스타일 (한글 `word-break: keep-all`, 상세·마크다운·갤러리·스레드) |
 | `app.js` | 암호화·저장·큐 동기화·상세 보기·마크다운 렌더·스레드·UI 로직 |
 | `manifest.webmanifest` | PWA 매니페스트 (`靑林밀린업무방`, `/secretary-inbox/` 절대경로) |
-| `sw.js` | 서비스 워커 (`secretary-inbox-v2.3`, network-first `no-store` + 타임아웃(HTML 3.5초·자산 4초) → 실패·지연·비정상 응답이면 캐시 폴백, `secretary-inbox-*` 캐시만 정리) |
+| `sw.js` | 서비스 워커 (`secretary-inbox-v2.3.1`, network-first `no-store` + 타임아웃(HTML 3.5초·자산 4초) → 실패·지연·비정상 응답이면 캐시 폴백, `secretary-inbox-*` 캐시만 정리) |
 | `icons/` | 앱 아이콘 (`icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png`, `favicon-32.png`) — v2.1: 딥 포레스트~청록 배경·문서함 트레이·`靑林` 한자·똑띠(녹색)·단디(레드)·야무(블랙&화이트) 3색 점 (`work/secretary-inbox-tools/make_icons.py`) |
 
 수거·큐 동기화 스크립트(`collect.py`, v2.2)와 비밀 설정은 워크스페이스에만 두고 저장소에 올리지 않습니다(`.gitignore`). `collect.py push-queue --owner ttoktti|dandi|yamu`는 그 비서의 큐 방에만 `body_md`·`links`·`attachments`(로컬 파일을 AES-GCM-256으로 암호화해 `bridge-files`의 그 비서 큐 폴더에 업로드)를 실어 새 `rev` 행을 올리고, 그 비서 큐 방의 이전 큐 행만 정리합니다. 큐에서 빠진 항목의 첨부는 어느 방의 어떤 행도 더 이상 참조하지 않을 때만 정리합니다. 단디·야무가 직접 쓸 수 있는 최소 독립 업로드 가이드는 워크스페이스 `work/secretary-inbox-v22/agent-upload-guide.md`에 있습니다(저장소에 올리지 않음).
+
+## v2.3.1 — 미전송 초안 자동 저장
+
+- **입력 즉시 localStorage 저장** — 항목 상세 코멘트 입력창(`#dInput`, 항목 id별 키 `secretary_inbox_draft_item_v1:<itemId>`)과 지시 채팅 입력창(`#input`, 전역 키 `secretary_inbox_draft_chat_v1`)에 타이핑하는 텍스트를 `input` 이벤트마다 debounce 없이 바로 저장합니다. `visibilitychange`(백그라운드 전환)·`pagehide`·`beforeunload`에서도 현재 입력값을 한 번 더 저장합니다. `sessionStorage`가 아니라 **`localStorage`** 를 써서 탭이 메모리에서 해제돼도 살아남습니다.
+- **복원** — 새로고침·새 탭·앱 재실행 뒤 지시 채팅을 열면 전역 초안이, 항목 상세를 열면 그 항목의 초안이 입력창에 그대로 돌아오고, textarea 높이도 내용에 맞게 다시 조절됩니다(`autosize`·`detailAutosize`).
+- **전송 성공 시에만 삭제** — 보내기 버튼을 눌러도 초안은 바로 지우지 않습니다. 말풍선이 `status: 'saved'`가 되는 `flushMessage` 성공 시점에(`draftSettleSent`) 보낸 원문(`draftRaw`)과 저장된 초안이 같을 때만 지웁니다. 오프라인·실패로 대기 중인 말풍선이 있으면 초안을 유지하되, 같은 글이 이미 대기 말풍선으로 있으면 입력창에 중복으로 다시 채우지 않습니다. 입력창을 직접 비우면 초안도 지워집니다.
+- 버전 표기·SW 캐시(`secretary-inbox-v2.3.1`)·자산 쿼리(`?v=2.3.1`)를 일괄 갱신했고, v2.3의 스크롤·백그라운드 수정, `word-break: keep-all`, `靑林` 표기, `room_hash` 3개는 그대로입니다.
 
 ## v2.3 — 흰 화면·스크롤 튐 수정
 
