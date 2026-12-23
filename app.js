@@ -1,5 +1,6 @@
-/* 비서단 확인함 v1.0 — 똑띠·단디·야무가 올린 확인 대기 항목과 내가 남긴 지시·자료를
- * 한곳에 모아 두는 종단간 암호화 확인함.
+/* 靑林밀린업무방 v2.0 — 靑林컴퍼니 임시저장소.
+ * 똑띠·단디·야무가 올린 확인 대기 항목(본문·HTML 미리보기·PDF·이미지·참고 링크)과
+ * 항목 전용 코멘트·지시를 한곳에 모아 두는 종단간 암호화 확인함.
  * - 클라이언트에서 AES-GCM-256으로 암호화해 Supabase(bridge_messages / bridge-files)에 저장
  * - 지시 말풍선(kind text/image/file) · 수거 ack(kind ack) · 확인 대기 큐 상태(kind queue) 모두
  *   이 앱 전용 채널(room_hash = SHA-256("secretary-inbox-v1:" + secret)) 안에서만 오감
@@ -17,6 +18,7 @@
     table: 'bridge_messages',
     roomPrefix: 'secretary-inbox-v1:',
     maxFile: 52428800,             // 첨부 1개 최대 50MB
+    bodyMax: 400000,               // 항목 본문(body_md) 최대 글자 수
     limit: 500,                    // 한 번에 불러오는 행 수
     pollMs: 20000,                 // 새 상태·수거 배지(ack) 확인 주기
     retryMs: 12000,                // 오프라인 대기 재전송 주기
@@ -42,8 +44,6 @@
   const ICON_SVG_HEAD =
     '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<path d="M4 6.5l2.2 2.2L10 5"/><path d="M4 15.5l2.2 2.2L10 14"/><path d="M13 7h7"/><path d="M13 16h7"/></svg>';
-  // 초기 확인 대기 항목 (서버·기기에 큐 상태가 하나도 없을 때만 씨앗으로 깔림)
-  const SEED_BASE = Date.parse('2026-12-23T08:30:00+09:00');
 
   const enc = new TextEncoder();
   const dec = new TextDecoder();
@@ -86,6 +86,12 @@
     installDismissed: false,
     confirmTarget: null,
     lightbox: null,
+    detailId: null,            // 열린 상세 보기 항목 id
+    detailTab: null,           // 현재 탭 키: 'body' | 'att:<id>' | 'images' | 'files'
+    detailAtt: null,           // html/pdf 미리보기 중인 첨부 메타
+    detailTabsList: [],        // 이 항목에서 고를 수 있는 탭 목록
+    detailPending: [],         // 상세 코멘트에 붙인 파일 { tmpId, file, url }
+    attCache: new Map(),       // storage_path → { url, blob, bytes, mime, text }
     theme: 'auto',
     enter: 'newline',
     imgQueue: [],
@@ -359,23 +365,47 @@
   }
 
   /* ================= 확인 대기 큐 ================= */
-  function initialSeed() {
-    const raw = [
-      ['똑띠', '디펜스 노트 북한 편 1부 공개 확인', '12/22 단디·야무 최종 합격, 공개 여부 결정 대기', '', ''],
-      ['똑띠', '국도 쉼터·화장실 제안서 국민생각함 제출', '12/22 최종 합격, 로그인·공개 범위 확인·제출 대기', '', ''],
-      ['똑띠', '사망신고 연동 통신 제안서 국민생각함 제출', '12/23 단디 최종 합격, 제출 대기', '', ''],
-      ['똑띠', '카드 실적 체크 v1.3 검수 방식·라벨', '단디 제외·야무 불가 회신, 자체 점검 마감 및 ‘혜택 23.5%’ 라벨 변경 여부', '', ''],
-      ['똑띠', 'DJI 오즈모 포켓 4P 구매 결정', '12/27 청계천 전(12/25 성탄절 고려) 오늘~내일 중 최저가 확인·결정', '', ''],
-      ['똑띠', '무신사 스탠다드 네이비 속기모 슬랙스', '33,890원 타임특가 (오늘 12/23 11:00 마감)', 'https://www.musinsa.com/products/2124223', '무신사 상품 페이지'],
-      ['똑띠', '비서단 인스타(cheongrim.ais) 1호 착수', '1호 제작·담당·마감 및 계정 개설 여부 확인', '', ''],
-      ['단디', '헬로카봇·디지몬 도감 수정본 재검수', '수정본 회신 대기', '', ''],
-      ['야무', '태현태윤 EP.03 v3 교체 업로드', '똑띠·단디 합격 완료, 교체 업로드·기존 영상 삭제·새 링크 회신 대기', '', ''],
-      ['야무', '보컬 앱 2종 (v3.0.1 / v1.0.1) 최종 확인', '단디 합격 완료, 야무 최종 확인 대기', '', ''],
-      ['야무', '기준본 대조 지침 해석 확인', '똑띠·단디 기준 정리 확정 답변 대기', '', '']
-    ];
-    return raw.map(function (r, i) {
-      return { id: 'seed-' + (i + 1), owner: r[0], title: r[1], memo: r[2], link: r[3], linkLabel: r[4], addedAt: SEED_BASE + i * 1000 };
+  // v2.0: 씨앗 항목을 앱 파일에 넣지 않는다 (공개 저장소에 실제 업무 내용이 평문으로 남지 않게).
+  // 큐는 암호화 저장소(Supabase · 이 방 전용 room_hash)에서만 읽는다.
+  function initialSeed() { return []; }
+
+  function cleanLinks(raw) {
+    const out = [], seen = new Set();
+    if (!Array.isArray(raw)) return out;
+    raw.slice(0, 24).forEach(function (r) {
+      let url = '', label = '';
+      if (typeof r === 'string') url = r;
+      else if (r && typeof r === 'object') { url = r.url || r.href || ''; label = r.label || r.title || ''; }
+      url = String(url || '').trim().slice(0, 500);
+      if (!/^https?:\/\//i.test(url) || seen.has(url)) return;
+      seen.add(url);
+      out.push({ url: url, label: String(label || '').replace(/\s+/g, ' ').trim().slice(0, 80) });
     });
+    return out.slice(0, 12);
+  }
+  function cleanAttachments(raw) {
+    const out = [], seen = new Set();
+    if (!Array.isArray(raw)) return out;
+    raw.slice(0, 20).forEach(function (a) {
+      if (!a || typeof a !== 'object') return;
+      const sp = String(a.storage_path || '').trim().slice(0, 400);
+      if (!sp || sp.charAt(0) === '/' || sp.split('/').indexOf('..') >= 0 || seen.has(sp)) return;
+      seen.add(sp);
+      let pt = ['html', 'pdf', 'image', 'file'].indexOf(a.preview_type) >= 0 ? a.preview_type : '';
+      const nm = String(a.name || '').slice(0, 120);
+      const mime = String(a.mime || 'application/octet-stream').slice(0, 80);
+      if (!pt) pt = (/^text\/html/i.test(mime) || /\.html?$/i.test(nm)) ? 'html' : (/^application\/pdf/i.test(mime) || /\.pdf$/i.test(nm)) ? 'pdf' : (/^image\//i.test(mime) ? 'image' : 'file');
+      out.push({
+        id: String(a.id || ('att-' + uuid().slice(0, 8))).slice(0, 60),
+        name: nm || 'file',
+        mime: mime,
+        size: Math.max(0, Number(a.size) || 0),
+        storage_path: sp,
+        iv: String(a.iv || '').slice(0, 64),
+        preview_type: pt
+      });
+    });
+    return out;
   }
   function cleanItem(raw) {
     if (!raw || typeof raw !== 'object') return null;
@@ -383,6 +413,7 @@
     if (!title) return null;
     let link = String(raw.link == null ? '' : raw.link).trim().slice(0, 500);
     if (link && !/^https?:\/\//i.test(link)) link = '';
+    const body = String(raw.body_md == null ? '' : raw.body_md).replace(/\r\n?/g, '\n').replace(/^\n+|\n+$/g, '').slice(0, CFG.bodyMax);
     return {
       id: String(raw.id || ('it-' + uuid().slice(0, 8))).slice(0, 80),
       owner: normOwner(raw.owner),
@@ -390,7 +421,10 @@
       memo: String(raw.memo == null ? '' : raw.memo).replace(/\s+/g, ' ').trim().slice(0, 600),
       link: link,
       linkLabel: String(raw.linkLabel == null ? '' : raw.linkLabel).trim().slice(0, 60),
-      addedAt: Number(raw.addedAt) || Date.now()
+      addedAt: Number(raw.addedAt) || Date.now(),
+      body_md: body,
+      links: cleanLinks(raw.links),
+      attachments: cleanAttachments(raw.attachments)
     };
   }
   function loadLocalQueue() {
@@ -471,16 +505,33 @@
     updateConn();
     pushQueue();
   }
+  function purgeAttachments(item) {
+    if (!item || !item.attachments || !item.attachments.length) return;
+    if (!navigator.onLine || S.queueDirty || S.pushBusy) return;   // 서버 큐 반영이 확인되기 전에는 보관
+    item.attachments.forEach(function (a) {
+      if (!a.storage_path) return;
+      storageDel(a.storage_path).then(function (r) {
+        if (r && (r.ok || r.status === 404)) {
+          const c = S.attCache.get(a.storage_path);
+          if (c && c.url) { try { URL.revokeObjectURL(c.url); } catch (e) {} }
+          S.attCache.delete(a.storage_path);
+        }
+      }).catch(function () {});
+    });
+  }
   function completeItem(id) {
     const idx = S.items.findIndex(function (x) { return x.id === id; });
     if (idx < 0) return;
     const item = S.items[idx];
     S.items.splice(idx, 1);
     queueChanged();
+    if (S.detailId === id) closeDetail();
     S.undoState = { item: item, index: idx };
     clearTimeout(S.undoTimer);
     const self = S.undoState;
-    S.undoTimer = setTimeout(function () { if (S.undoState === self) S.undoState = null; }, 6000);
+    S.undoTimer = setTimeout(function () {
+      if (S.undoState === self) { S.undoState = null; purgeAttachments(item); }
+    }, 6000);
     toast('‘' + truncate(item.title, 20) + '’ 완료 처리했어요', 6000, '되돌리기', undoComplete);
   }
   function undoComplete() {
@@ -602,9 +653,8 @@
           S.queueReady = true;
           persistQueue();
         }
-        // 서버에 큐 행이 하나도 없음 → 로컬 상태를 올려 동기화 시작
-        S.queuePushedVer = -1;
-        if (!S.pushBusy) scheduleQueuePush();
+        // 서버에 큐 행이 하나도 없음: 빈 큐를 밀어 넣지 않고, 항목·변경이 생길 때(rev 1) 올라가게 둔다.
+        if (!S.queueDirty) { S.queuePushedVer = S.queueVer; persistQueue(); }
       }
 
       S.dbError = false;
@@ -614,6 +664,7 @@
       renderQueue();
       updateCounts();
       updateConn();
+      if (S.detailId) syncDetailAfterPull();
       return true;
     } catch (e) {
       const msg = String((e && e.message) || '');
@@ -828,7 +879,7 @@
   }
   function buildAllText() {
     const msgs = S.messages.slice().sort(function (a, b) { return msgTime(a) - msgTime(b); });
-    const head = '[비서단 확인함 · 지시 채팅] ' + full(Date.now()) + ' (' + msgs.length + '건)';
+    const head = '[靑林밀린업무방 · 지시 채팅] ' + full(Date.now()) + ' (' + msgs.length + '건)';
     const blocks = msgs.map(function (m) {
       let body;
       if (m.kind === 'text') {
@@ -966,12 +1017,12 @@
     const wrap = document.createElement('div');
     wrap.className = 'q-empty';
     const img = document.createElement('img');
-    img.src = '/secretary-inbox/icons/icon-192.png?v=1.0';
+    img.src = '/secretary-inbox/icons/icon-192.png?v=2.0';
     img.alt = '';
     img.width = 64; img.height = 64;
     const t = document.createElement('p');
     t.className = 'q-empty-title';
-    t.textContent = S.filter === 'all' ? '확인 대기 중인 항목이 없어요' : S.filter + '에게 맡긴 확인 대기가 없어요';
+    t.textContent = S.filter === 'all' ? '밀린 업무가 없어요' : S.filter + '에게 맡긴 확인 대기가 없어요';
     const s = document.createElement('p');
     s.className = 'q-empty-sub';
     s.textContent = '오른쪽 아래 ‘항목 추가’로 직접 더하거나, 지시 채팅에서 새로 남겨 보세요.';
@@ -979,10 +1030,41 @@
     return wrap;
   }
 
+  const CB_ICON = {
+    body: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4.5h7l4 4V19a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 19V6a1.5 1.5 0 0 1 1-1.5z"/><path d="M9 11h6M9 14.5h6M9 18h4"/></svg>',
+    html: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 8L4.5 12l4 4"/><path d="M15.5 8l4 4-4 4"/><path d="M13.2 5.5l-2.4 13"/></svg>',
+    pdf: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 4.5h7l4 4V19a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 6 19V6a1.5 1.5 0 0 1 1-1.5z"/><path d="M9 16l2-3 2 2 2-4"/></svg>',
+    img: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="3"/><circle cx="9" cy="10" r="1.6"/><path d="M20.5 15.5l-4.6-4.3L7 19"/></svg>',
+    file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 11.5l-8 8a5 5 0 0 1-7-7l8-8a3.3 3.3 0 0 1 4.7 4.7l-7.7 7.7a1.7 1.7 0 0 1-2.4-2.4l6.9-6.9"/></svg>',
+    cmt: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.6a8.4 8.4 0 0 1-12.3 7.4L3 20.6l1.7-5.4A8.4 8.4 0 1 1 21 11.6z"/></svg>'
+  };
+  function commentsOf(itemId) {
+    return S.messages.filter(function (m) { return m.itemId === itemId; });
+  }
+  function contentBadges(it) {
+    const out = [];
+    if (it.body_md) out.push({ k: 'body', cls: 'b-body', label: '본문 있음' });
+    const atts = it.attachments || [];
+    const htmls = atts.filter(function (a) { return a.preview_type === 'html'; });
+    const pdfs = atts.filter(function (a) { return a.preview_type === 'pdf'; });
+    const imgs = atts.filter(function (a) { return a.preview_type === 'image'; });
+    const files = atts.filter(function (a) { return a.preview_type === 'file'; });
+    if (htmls.length) out.push({ k: 'html', cls: 'b-html', label: htmls.length > 1 ? 'HTML 미리보기 ' + htmls.length : 'HTML 미리보기' });
+    if (pdfs.length) out.push({ k: 'pdf', cls: 'b-pdf', label: pdfs.length > 1 ? 'PDF ' + pdfs.length : 'PDF' });
+    if (imgs.length) out.push({ k: 'img', cls: 'b-img', label: '이미지 ' + imgs.length + '장' });
+    if (files.length) out.push({ k: 'file', cls: 'b-file', label: '파일 ' + files.length });
+    const cm = commentsOf(it.id).length;
+    if (cm) out.push({ k: 'cmt', cls: 'b-cmt', label: '코멘트 ' + cm });
+    return out;
+  }
+
   function buildCard(it) {
     const card = document.createElement('article');
     card.className = 'card';
     card.dataset.id = it.id;
+    card.setAttribute('role', 'button');
+    card.setAttribute('tabindex', '0');
+    card.setAttribute('aria-label', it.title + ' — 상세 보기');
 
     const top = document.createElement('div');
     top.className = 'card-top';
@@ -1020,6 +1102,28 @@
       card.appendChild(p);
     }
 
+    const cbs = contentBadges(it);
+    if (cbs.length) {
+      const row = document.createElement('div');
+      row.className = 'cbadges';
+      cbs.forEach(function (b) {
+        const el = document.createElement('span');
+        el.className = 'cbadge ' + b.cls;
+        el.innerHTML = CB_ICON[b.k] || '';
+        const t = document.createElement('span');
+        t.textContent = b.label;
+        el.appendChild(t);
+        row.appendChild(el);
+      });
+      card.appendChild(row);
+    }
+    if (it.body_md || (it.attachments && it.attachments.length)) {
+      const hint = document.createElement('p');
+      hint.className = 'card-hint';
+      hint.innerHTML = '<span>눌러서 내용 보기</span><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5.5l6.5 6.5L9 18.5"/></svg>';
+      card.appendChild(hint);
+    }
+
     const acts = document.createElement('div');
     acts.className = 'card-actions';
     const go = document.createElement('button');
@@ -1044,6 +1148,10 @@
     list.textContent = '';
     if (!items.length) { list.appendChild(buildQueueEmpty()); return; }
     items.forEach(function (it) { list.appendChild(buildCard(it)); });
+    const foot = document.createElement('p');
+    foot.className = 'q-foot';
+    foot.textContent = '靑林컴퍼니 · 임시저장소 · AES-GCM-256 종단간 암호화';
+    list.appendChild(foot);
   }
 
   /* ================= 그리기 — 지시 채팅 ================= */
@@ -1063,7 +1171,7 @@
     wrap.className = 'empty';
     wrap.innerHTML =
       '<span class="brand-ico brand-ico-lg" aria-hidden="true">' +
-      '<img src="/secretary-inbox/icons/icon-192.png?v=1.0" alt="" width="96" height="96"/>' +
+      '<img src="/secretary-inbox/icons/icon-192.png?v=2.0" alt="" width="96" height="96"/>' +
       '</span>' +
       '<p class="e-title">비서단에게 남길 지시를<br>여기에 적어 두세요.</p>' +
       '<p class="e-sub">보내는 즉시 암호화되어 저장되고, 똑띠가 확인해 전달합니다.</p>';
@@ -1180,6 +1288,7 @@
     const msgs = S.messages.slice().sort(function (a, b) { return msgTime(a) - msgTime(b); });
     if (!msgs.length) {
       inner.appendChild(buildEmpty());
+      if (S.detailId) renderDetailThread();
       return;
     }
     let lastDay = '';
@@ -1206,6 +1315,7 @@
         }
       }
     });
+    if (S.detailId) renderDetailThread();
   }
 
   function renderCtxBar() {
@@ -1248,6 +1358,464 @@
     const chat = $('chat');
     if (!chat) return;
     requestAnimationFrame(function () { chat.scrollTop = chat.scrollHeight; });
+  }
+
+  /* ================= 항목 상세 보기 · 마크다운 · 첨부 · 항목 코멘트 ================= */
+  function escHtml(s) {
+    return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function mdInline(text) {
+    let s = escHtml(text);
+    s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, function (m, label, url) {
+      return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + label + '</a>';
+    });
+    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, function (m, pre, url) {
+      return pre + '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + '</a>';
+    });
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
+    s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+    s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+    return s;
+  }
+  function renderMarkdown(src) {
+    const lines = String(src == null ? '' : src).replace(/\r\n?/g, '\n').split('\n');
+    let html = '';
+    let i = 0;
+    const blank = function (l) { return !l || !l.trim(); };
+    const isSep = function (l) { return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(l); };
+    const splitRow = function (l) {
+      let t = l.trim();
+      if (t.charAt(0) === '|') t = t.slice(1);
+      if (t.charAt(t.length - 1) === '|') t = t.slice(0, -1);
+      return t.split('|').map(function (c) { return c.trim(); });
+    };
+    const blockStart = function (l) {
+      return /^(#{1,6})\s+/.test(l) || /^\s*```/.test(l) || /^\s*>/.test(l) || /^\s*([-*+]|\d+\.)\s+/.test(l) || /^\s*([-*_])\s*(\1\s*){2,}$/.test(l);
+    };
+    while (i < lines.length) {
+      const line = lines[i];
+      if (blank(line)) { i++; continue; }
+      if (/^\s*```/.test(line)) {
+        i++;
+        const buf = [];
+        while (i < lines.length && !/^\s*```/.test(lines[i])) buf.push(lines[i++]);
+        i++;
+        html += '<pre><code>' + escHtml(buf.join('\n')) + '</code></pre>';
+        continue;
+      }
+      if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(line)) { html += '<hr/>'; i++; continue; }
+      const hm = line.match(/^(#{1,6})\s+(.*)$/);
+      if (hm) {
+        const lvl = Math.min(6, hm[1].length + 1);
+        html += '<h' + lvl + '>' + mdInline(hm[2].replace(/\s+#+\s*$/, '')) + '</h' + lvl + '>';
+        i++; continue;
+      }
+      if (/^\s*>\s?/.test(line)) {
+        const buf = [];
+        while (i < lines.length && /^\s*>\s?/.test(lines[i])) buf.push(lines[i++].replace(/^\s*>\s?/, ''));
+        html += '<blockquote>' + buf.map(function (b) { return '<p>' + mdInline(b) + '</p>'; }).join('') + '</blockquote>';
+        continue;
+      }
+      if (line.indexOf('|') >= 0 && i + 1 < lines.length && isSep(lines[i + 1])) {
+        const heads = splitRow(line);
+        const seps = splitRow(lines[i + 1]);
+        const aligns = seps.map(function (c) {
+          const l = c.charAt(0) === ':';
+          const r = c.charAt(c.length - 1) === ':';
+          return l && r ? 'center' : (r ? 'right' : 'left');
+        });
+        i += 2;
+        const rows = [];
+        while (i < lines.length && !blank(lines[i]) && lines[i].indexOf('|') >= 0 && !blockStart(lines[i])) rows.push(splitRow(lines[i++]));
+        let t = '<div class="md-table-wrap"><table><thead><tr>';
+        heads.forEach(function (h, k) { t += '<th style="text-align:' + (aligns[k] || 'left') + '">' + mdInline(h) + '</th>'; });
+        t += '</tr></thead><tbody>';
+        rows.forEach(function (r) {
+          t += '<tr>';
+          for (let k = 0; k < heads.length; k++) t += '<td style="text-align:' + (aligns[k] || 'left') + '">' + mdInline(r[k] || '') + '</td>';
+          t += '</tr>';
+        });
+        t += '</tbody></table></div>';
+        html += t; continue;
+      }
+      const lm = line.match(/^\s*([-*+]|\d+\.)\s+(.*)$/);
+      if (lm) {
+        const ordered = /\d+\./.test(lm[1]);
+        const items = [];
+        while (i < lines.length) {
+          const m2 = lines[i].match(/^\s*([-*+]|\d+\.)\s+(.*)$/);
+          if (!m2) break;
+          items.push('<li>' + mdInline(m2[2]) + '</li>');
+          i++;
+        }
+        html += (ordered ? '<ol>' : '<ul>') + items.join('') + (ordered ? '</ol>' : '</ul>');
+        continue;
+      }
+      const buf = [line];
+      i++;
+      while (i < lines.length && !blank(lines[i]) && !blockStart(lines[i]) &&
+             !(lines[i].indexOf('|') >= 0 && i + 1 < lines.length && isSep(lines[i + 1]))) {
+        buf.push(lines[i++]);
+      }
+      html += '<p>' + mdInline(buf.join('\n')).replace(/\n/g, '<br>') + '</p>';
+    }
+    return html;
+  }
+
+  function detailItem() {
+    if (!S.detailId) return null;
+    return S.items.find(function (x) { return x.id === S.detailId; }) || null;
+  }
+  function detailTabsFor(it) {
+    const tabs = [];
+    if (it.body_md) tabs.push({ key: 'body', label: '본문', ico: 'body' });
+    (it.attachments || []).forEach(function (a) {
+      if (a.preview_type === 'html') tabs.push({ key: 'att:' + a.id, label: 'HTML 미리보기', ico: 'html', att: a });
+      else if (a.preview_type === 'pdf') tabs.push({ key: 'att:' + a.id, label: 'PDF', ico: 'pdf', att: a });
+    });
+    const imgs = (it.attachments || []).filter(function (a) { return a.preview_type === 'image'; });
+    if (imgs.length) tabs.push({ key: 'images', label: '이미지 ' + imgs.length + '장', ico: 'img' });
+    const files = (it.attachments || []).filter(function (a) { return a.preview_type === 'file'; });
+    if (files.length) tabs.push({ key: 'files', label: '파일 ' + files.length, ico: 'file' });
+    return tabs;
+  }
+  function hideAllPanes() {
+    ['paneBody', 'paneHtml', 'panePdf', 'paneImages', 'paneFiles'].forEach(function (id) {
+      const el = $(id); if (el) el.hidden = true;
+    });
+  }
+  function clearDetailPending() {
+    S.detailPending.forEach(function (pf) { if (pf.url) { try { URL.revokeObjectURL(pf.url); } catch (e) {} } });
+    S.detailPending = [];
+    renderDetailAttachStrip();
+    updateDetailSend();
+  }
+  function openDetail(id) {
+    const it = S.items.find(function (x) { return x.id === id; });
+    if (!it) return;
+    clearDetailPending();
+    S.detailId = id;
+    S.detailTab = null;
+    S.detailAtt = null;
+    $('detailView').hidden = false;
+    fillDetail(it, false);
+    renderDetailThread();
+    updateDetailSend();
+    const sc = $('detailScroll');
+    if (sc) sc.scrollTop = 0;
+  }
+  function closeDetail() {
+    S.detailId = null; S.detailTab = null; S.detailAtt = null;
+    $('detailView').hidden = true;
+    clearDetailPending();
+    const f = $('htmlFrame'); if (f) f.removeAttribute('srcdoc');
+    S.detailTabsList = [];
+  }
+  function syncDetailAfterPull() {
+    if (!S.detailId) return;
+    const it = detailItem();
+    if (!it) { closeDetail(); return; }
+    renderDetailThread();
+    fillDetail(it, true);
+  }
+  function fillDetail(it, keepTab) {
+    $('detailTitle').textContent = it.title;
+    $('detailBadge').className = 'badge b-' + OWNER_CLS[it.owner];
+    $('detailOwner').textContent = it.owner;
+    $('detailAdded').textContent = full(it.addedAt) + ' 추가';
+    const memo = $('detailMemo');
+    memo.textContent = it.memo || '';
+    memo.hidden = !it.memo;
+    $('detailToBadge').className = 'badge b-' + OWNER_CLS[it.owner];
+    $('detailToName').textContent = it.owner;
+
+    const lk = $('detailLinks');
+    lk.textContent = '';
+    const all = [];
+    if (it.link) {
+      let lab = it.linkLabel;
+      if (!lab) { try { lab = new URL(it.link).hostname.replace(/^www\./, ''); } catch (e) { lab = '링크'; } }
+      all.push({ url: it.link, label: lab });
+    }
+    (it.links || []).forEach(function (l) {
+      if (!all.some(function (x) { return x.url === l.url; })) all.push(l);
+    });
+    all.forEach(function (l) {
+      const a = document.createElement('a');
+      a.className = 'dlink'; a.href = l.url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+      const sp = document.createElement('span'); sp.textContent = l.label || l.url;
+      a.appendChild(sp);
+      a.insertAdjacentHTML('beforeend', '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7"/><path d="M9 7h8v8"/></svg>');
+      lk.appendChild(a);
+    });
+    lk.hidden = !all.length;
+
+    const tabs = detailTabsFor(it);
+    S.detailTabsList = tabs;
+    const nav = $('detailTabs');
+    nav.textContent = '';
+    nav.hidden = !tabs.length;
+    tabs.forEach(function (t) {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'dtab'; b.dataset.tab = t.key;
+      b.setAttribute('role', 'tab');
+      b.innerHTML = CB_ICON[t.ico] || '';
+      const sp = document.createElement('span'); sp.textContent = t.label;
+      b.appendChild(sp);
+      nav.appendChild(b);
+    });
+    let key = keepTab ? S.detailTab : null;
+    if (!key || !tabs.some(function (t) { return t.key === key; })) key = tabs.length ? tabs[0].key : null;
+    S.detailTab = null;
+    if (key) selectDetailTab(key);
+    else hideAllPanes();
+  }
+  async function getAttBlob(att) {
+    const key = att.storage_path;
+    const hit = S.attCache.get(key);
+    if (hit && hit.url) return hit;
+    const res = await storageGet(key);
+    if (!res.ok) throw new Error('storage ' + res.status);
+    const enc = new Uint8Array(await res.arrayBuffer());
+    const bytes = await decryptBytes(enc, S.cryptoKey);
+    const blob = new Blob([bytes], { type: att.mime || 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const c = { url: url, blob: blob, bytes: bytes, mime: att.mime || '', text: null };
+    S.attCache.set(key, c);
+    return c;
+  }
+  async function getAttText(att) {
+    const c = await getAttBlob(att);
+    if (c.text == null) c.text = dec.decode(c.bytes);
+    return c.text;
+  }
+  async function selectDetailTab(key) {
+    if (!S.detailId) return;
+    const it = detailItem();
+    if (!it) return;
+    const tab = S.detailTabsList.find(function (t) { return t.key === key; });
+    if (!tab) return;
+    S.detailTab = key;
+    document.querySelectorAll('#detailTabs .dtab').forEach(function (b) {
+      const on = b.dataset.tab === key;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    hideAllPanes();
+    const itemId = it.id;
+    try {
+      if (key === 'body') {
+        $('paneBody').hidden = false;
+        $('mdBody').innerHTML = renderMarkdown(it.body_md || '');
+      } else if (key === 'images') {
+        $('paneImages').hidden = false;
+        renderGallery(it);
+      } else if (key === 'files') {
+        $('paneFiles').hidden = false;
+        renderFileList(it);
+      } else if (tab.att && tab.att.preview_type === 'html') {
+        const att = tab.att;
+        S.detailAtt = att;
+        $('paneHtml').hidden = false;
+        const frame = $('htmlFrame');
+        frame.removeAttribute('srcdoc');
+        frame.setAttribute('title', att.name || 'HTML 미리보기');
+        $('btnHtmlDl').disabled = true; $('btnHtmlOpen').disabled = true;
+        const text = await getAttText(att);
+        if (S.detailId !== itemId || S.detailTab !== key) return;
+        frame.srcdoc = text;
+        $('btnHtmlDl').disabled = false; $('btnHtmlOpen').disabled = false;
+      } else if (tab.att && tab.att.preview_type === 'pdf') {
+        const att = tab.att;
+        S.detailAtt = att;
+        $('panePdf').hidden = false;
+        $('pdfName').textContent = att.name || 'PDF';
+        $('pdfSize').textContent = fmtSize(att.size) + ' · ' + (att.mime || 'application/pdf');
+      }
+    } catch (e) {
+      console.error(e);
+      toast('내용을 불러오지 못했어요. 잠시 뒤 다시 열어 주세요.', 2800);
+    }
+  }
+  function renderGallery(it) {
+    const g = $('gallery');
+    g.textContent = '';
+    const imgs = (it.attachments || []).filter(function (a) { return a.preview_type === 'image'; });
+    imgs.forEach(function (att) {
+      const btn = document.createElement('button');
+      btn.type = 'button'; btn.className = 'gal-item'; btn.dataset.attId = att.id;
+      btn.setAttribute('aria-label', (att.name || '이미지') + ' 크게 보기');
+      const img = document.createElement('img'); img.alt = att.name || '이미지'; img.hidden = true; img.decoding = 'async';
+      const ph = document.createElement('span'); ph.className = 'gal-ph'; ph.textContent = '불러오는 중…';
+      btn.appendChild(img); btn.appendChild(ph);
+      g.appendChild(btn);
+      getAttBlob(att).then(function (c) {
+        if (!btn.isConnected) return;
+        img.src = c.url; img.hidden = false; ph.remove();
+      }).catch(function () { if (ph.isConnected) ph.textContent = '불러오지 못했어요'; });
+    });
+  }
+  async function openAttLightbox(att) {
+    try {
+      const c = await getAttBlob(att);
+      S.lightbox = { url: c.url, name: att.name || 'photo.jpg' };
+      $('lbImg').src = c.url;
+      $('lbImg').alt = att.name || '';
+      $('lightbox').hidden = false;
+    } catch (e) { toast('사진을 열 수 없어요.', 2000); }
+  }
+  function renderFileList(it) {
+    const box = $('fileList');
+    box.textContent = '';
+    (it.attachments || []).filter(function (a) { return a.preview_type === 'file'; }).forEach(function (att) {
+      const card = document.createElement('div'); card.className = 'att-file-card';
+      const ico = document.createElement('span'); ico.className = 'att-file-ico b-file'; ico.textContent = '📎'; ico.setAttribute('aria-hidden', 'true');
+      const meta = document.createElement('div'); meta.className = 'att-file-meta';
+      const nm = document.createElement('strong'); nm.textContent = att.name;
+      const sz = document.createElement('span'); sz.textContent = fmtSize(att.size);
+      meta.appendChild(nm); meta.appendChild(sz);
+      const dl = document.createElement('button'); dl.type = 'button'; dl.className = 'abtn'; dl.style.flex = 'none'; dl.textContent = '받기';
+      dl.addEventListener('click', function () { saveAttFile(att, dl); });
+      card.appendChild(ico); card.appendChild(meta); card.appendChild(dl);
+      box.appendChild(card);
+    });
+  }
+  async function openAttNewTab(att) {
+    try {
+      const c = await getAttBlob(att);
+      const w = window.open(c.url, '_blank');
+      if (!w) toast('새 창이 막혀 있어요. ‘다운로드’를 눌러 주세요.', 2600);
+    } catch (e) { console.error(e); toast('파일을 열지 못했어요.', 2200); }
+  }
+  async function saveAttFile(att, btn) {
+    const old = btn ? btn.textContent : '';
+    try {
+      if (btn) { btn.disabled = true; btn.textContent = '여는 중…'; }
+      const c = await getAttBlob(att);
+      const a = document.createElement('a');
+      a.href = c.url; a.download = att.name || 'file';
+      document.body.appendChild(a); a.click(); a.remove();
+      toast('‘' + (att.name || '파일') + '’ 저장을 시작했어요', 1800);
+      if (btn) { btn.textContent = '저장됨 ✓'; setTimeout(function () { if (btn.isConnected) { btn.textContent = old; btn.disabled = false; } }, 1400); }
+    } catch (e) {
+      console.error(e);
+      toast('파일을 열지 못했어요.', 2200);
+      if (btn) { btn.disabled = false; btn.textContent = old; }
+    }
+  }
+
+  function renderDetailThread() {
+    const list = $('threadList');
+    if (!list) return;
+    const cnt = $('threadCount');
+    list.textContent = '';
+    const id = S.detailId;
+    if (!id) { if (cnt) cnt.textContent = ''; return; }
+    const ack = latestAck();
+    const msgs = commentsOf(id).sort(function (a, b) { return msgTime(a) - msgTime(b); });
+    if (cnt) cnt.textContent = msgs.length ? msgs.length + '건' : '';
+    if (!msgs.length) {
+      const e = document.createElement('p'); e.className = 'thread-empty';
+      e.textContent = '아직 코멘트가 없어요. 아래에 이 항목에 대한 지시나 자료를 바로 남겨 보세요.';
+      list.appendChild(e);
+      return;
+    }
+    let lastDay = '';
+    msgs.forEach(function (m) {
+      const t = msgTime(m);
+      const day = ymd(t);
+      if (day !== lastDay) {
+        lastDay = day;
+        const sep = document.createElement('div'); sep.className = 'day-sep'; sep.textContent = dayLabel(t);
+        list.appendChild(sep);
+      }
+      list.appendChild(buildMsgEl(m, ack));
+    });
+  }
+  function detailAutosize(el) {
+    el.style.height = 'auto';
+    el.style.height = Math.min(el.scrollHeight, 140) + 'px';
+  }
+  function updateDetailSend() {
+    const input = $('dInput');
+    if (!input) return;
+    const has = (cleanText(input.value).length > 0) || S.detailPending.length > 0;
+    $('dSend').disabled = !has;
+  }
+  function addDetailFiles(fileList) {
+    const files = Array.from(fileList || []);
+    for (const f of files) {
+      if (f.size > CFG.maxFile) { toast('“' + f.name + '”은(는) 50MB를 넘어 첨부할 수 없어요.', 3000); continue; }
+      const isImage = /^image\//i.test(f.type || '');
+      S.detailPending.push({ tmpId: uuid(), file: f, url: isImage ? URL.createObjectURL(f) : null });
+    }
+    renderDetailAttachStrip();
+    updateDetailSend();
+  }
+  function renderDetailAttachStrip() {
+    const strip = $('dAttachStrip');
+    if (!strip) return;
+    strip.textContent = '';
+    if (!S.detailPending.length) { strip.hidden = true; return; }
+    strip.hidden = false;
+    S.detailPending.forEach(function (pf) {
+      const box = document.createElement('div');
+      box.className = 'att';
+      if (pf.url) {
+        const img = document.createElement('img');
+        img.className = 'att-thumb'; img.src = pf.url; img.alt = '';
+        box.appendChild(img);
+      } else {
+        const ico = document.createElement('span');
+        ico.className = 'att-ico'; ico.textContent = '📎'; ico.setAttribute('aria-hidden', 'true');
+        box.appendChild(ico);
+      }
+      const nm = document.createElement('span');
+      nm.className = 'att-name'; nm.textContent = pf.file.name;
+      box.appendChild(nm);
+      const rm = document.createElement('button');
+      rm.type = 'button'; rm.className = 'att-rm'; rm.textContent = '✕';
+      rm.setAttribute('aria-label', pf.file.name + ' 첨부 취소');
+      rm.addEventListener('click', function () {
+        if (pf.url) { try { URL.revokeObjectURL(pf.url); } catch (e) {} }
+        S.detailPending = S.detailPending.filter(function (x) { return x.tmpId !== pf.tmpId; });
+        renderDetailAttachStrip();
+        updateDetailSend();
+      });
+      box.appendChild(rm);
+      strip.appendChild(box);
+    });
+  }
+  function scrollDetailToBottom() {
+    const sc = $('detailScroll');
+    if (!sc) return;
+    requestAnimationFrame(function () { sc.scrollTop = sc.scrollHeight; });
+  }
+  function detailSend() {
+    if (!S.cryptoKey || !S.detailId) return;
+    const it = detailItem();
+    if (!it) return;
+    const input = $('dInput');
+    const text = cleanText(input.value);
+    const files = S.detailPending.slice();
+    if (!text && !files.length) return;
+    input.value = '';
+    detailAutosize(input);
+    const to = OWNERS.indexOf(it.owner) >= 0 ? it.owner : '똑띠';
+    const ctx = { itemId: it.id, itemTitle: it.title };
+    if (files.length) {
+      S.detailPending = [];
+      renderDetailAttachStrip();
+      files.forEach(function (pf, i) {
+        sendFileMessage(pf.file, i === 0 ? text : '', to, ctx);
+      });
+    } else {
+      sendTextMessage(text, to, ctx);
+    }
+    updateDetailSend();
+    setTimeout(scrollDetailToBottom, 80);
   }
 
   /* ================= 화면 전환 ================= */
@@ -1411,7 +1979,7 @@
       $('installText').textContent = '공유 버튼을 누른 뒤 ‘홈 화면에 추가’를 선택하면 앱처럼 열려요.';
       $('btnInstall').hidden = true;
     } else {
-      $('installText').innerHTML = '홈 화면에 <strong>비서단 확인함</strong> 앱으로 설치해 두세요.';
+      $('installText').innerHTML = '홈 화면에 <strong>靑林밀린업무방</strong> 앱으로 설치해 두세요.';
       $('btnInstall').hidden = false;
     }
     b.hidden = false;
@@ -1571,11 +2139,24 @@
     });
     $('queueList').addEventListener('click', function (e) {
       const btn = e.target.closest('button[data-act]');
-      if (!btn) return;
-      const card = btn.closest('.card');
+      if (btn) {
+        const card = btn.closest('.card');
+        if (!card) return;
+        if (btn.dataset.act === 'instruct') startInstructionFromItem(card.dataset.id);
+        else if (btn.dataset.act === 'done') completeItem(card.dataset.id);
+        return;
+      }
+      if (e.target.closest('a')) return;
+      const card = e.target.closest('.card');
+      if (card) openDetail(card.dataset.id);
+    });
+    $('queueList').addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (e.target.closest('button, a')) return;
+      const card = e.target.closest('.card');
       if (!card) return;
-      if (btn.dataset.act === 'instruct') startInstructionFromItem(card.dataset.id);
-      else if (btn.dataset.act === 'done') completeItem(card.dataset.id);
+      e.preventDefault();
+      openDetail(card.dataset.id);
     });
     $('btnAdd').addEventListener('click', openAddModal);
     document.querySelectorAll('#segOwner .seg-btn').forEach(function (b) {
@@ -1663,6 +2244,68 @@
     $('btnKeySave').addEventListener('click', saveKeyFromGate);
     $('keyInput').addEventListener('keydown', function (e) { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) saveKeyFromGate(); });
 
+    // ── 항목 상세 보기: 뒤로 · 완료 · 탭 · 갤러리 · 첨부 · 항목 코멘트 ──
+    $('btnDetailBack').addEventListener('click', closeDetail);
+    $('btnDetailDone').addEventListener('click', function () {
+      if (S.detailId) completeItem(S.detailId);
+    });
+    $('detailTabs').addEventListener('click', function (e) {
+      const b = e.target.closest('.dtab');
+      if (b && b.dataset.tab) selectDetailTab(b.dataset.tab);
+    });
+    $('gallery').addEventListener('click', function (e) {
+      const b = e.target.closest('.gal-item');
+      if (!b) return;
+      const it = detailItem();
+      if (!it) return;
+      const att = (it.attachments || []).find(function (a) { return a.id === b.dataset.attId; });
+      if (att) openAttLightbox(att);
+    });
+    $('btnHtmlDl').addEventListener('click', function () { if (S.detailAtt) saveAttFile(S.detailAtt, $('btnHtmlDl')); });
+    $('btnHtmlOpen').addEventListener('click', function () { if (S.detailAtt) openAttNewTab(S.detailAtt); });
+    $('btnPdfOpen').addEventListener('click', function () { if (S.detailAtt) openAttNewTab(S.detailAtt); });
+    $('btnPdfDl').addEventListener('click', function () { if (S.detailAtt) saveAttFile(S.detailAtt, $('btnPdfDl')); });
+
+    $('threadList').addEventListener('click', function (e) {
+      const btn = e.target.closest('button[data-act]');
+      if (!btn) return;
+      const el = btn.closest('.msg');
+      if (!el) return;
+      const m = S.messages.find(function (x) { return x.localId === el.dataset.id; });
+      if (!m) return;
+      const act = btn.dataset.act;
+      if (act === 'copy') copyOne(m);
+      else if (act === 'delete') askDelete(m);
+      else if (act === 'retry') flushMessage(m);
+      else if (act === 'open') openLightboxFor(m);
+      else if (act === 'download') downloadMsg(m, btn);
+    });
+
+    const dInput = $('dInput');
+    dInput.addEventListener('input', function () { detailAutosize(dInput); updateDetailSend(); });
+    dInput.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        if (S.enter === 'send') { e.preventDefault(); detailSend(); }
+      }
+    });
+    $('dSend').addEventListener('click', detailSend);
+    $('dFileInput').addEventListener('change', function (e) {
+      addDetailFiles(e.target.files);
+      e.target.value = '';
+    });
+    dInput.addEventListener('paste', function (e) {
+      const items = e.clipboardData && e.clipboardData.items;
+      if (!items) return;
+      const files = [];
+      for (const cit of items) {
+        if (cit.kind === 'file') {
+          const f = cit.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length) { e.preventDefault(); addDetailFiles(files); }
+    });
+
     $('btnInstall').addEventListener('click', async function () {
       const ev = S.installEvent;
       if (!ev) { hideInstallBanner(false); return; }
@@ -1687,7 +2330,9 @@
     window.addEventListener('keydown', function (e) {
       if (e.key !== 'Escape') return;
       if (!$('lightbox').hidden) { $('lightbox').hidden = true; S.lightbox = null; return; }
+      const openModal = Array.prototype.some.call(document.querySelectorAll('.modal'), function (m) { return !m.hidden; });
       document.querySelectorAll('.modal').forEach(function (m) { m.hidden = true; });
+      if (!openModal && !$('detailView').hidden) { closeDetail(); return; }
     });
   }
 
