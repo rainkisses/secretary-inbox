@@ -1587,6 +1587,11 @@
     S.attCache.set(key, c);
     return c;
   }
+  function stripScriptsForPreview(html) {
+    // 미리보기는 sandbox="" 로 스크립트를 막는다. 막힌 <script> 태그가 콘솔 오류를 내지 않도록
+    // srcdoc에 넣기 전에 <script> 요소를 덜어낸다(스타일·구조는 그대로 보존).
+    return String(html == null ? '' : html).replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '');
+  }
   async function getAttText(att) {
     const c = await getAttBlob(att);
     if (c.text == null) c.text = dec.decode(c.bytes);
@@ -1626,7 +1631,7 @@
         $('btnHtmlDl').disabled = true; $('btnHtmlOpen').disabled = true;
         const text = await getAttText(att);
         if (S.detailId !== itemId || S.detailTab !== key) return;
-        frame.srcdoc = text;
+        frame.srcdoc = stripScriptsForPreview(text);
         $('btnHtmlDl').disabled = false; $('btnHtmlOpen').disabled = false;
       } else if (tab.att && tab.att.preview_type === 'pdf') {
         const att = tab.att;
