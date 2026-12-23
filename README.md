@@ -1,4 +1,4 @@
-# 靑林밀린업무방 (secretary-inbox) v2.2
+# 靑林밀린업무방 (secretary-inbox) v2.3
 
 **靑林컴퍼니 임시저장소** — 똑띠·단디·야무가 올린 **확인 대기 항목**과 그 항목의 **본문·HTML 미리보기·PDF·이미지·참고 링크**, 그리고 거기에 바로 남기는 **항목 전용 코멘트**를 한곳에 모아 두는 종단간 암호화 PWA입니다.
 
@@ -70,7 +70,16 @@
 | `style.css` | 테마·스타일 (한글 `word-break: keep-all`, 상세·마크다운·갤러리·스레드) |
 | `app.js` | 암호화·저장·큐 동기화·상세 보기·마크다운 렌더·스레드·UI 로직 |
 | `manifest.webmanifest` | PWA 매니페스트 (`靑林밀린업무방`, `/secretary-inbox/` 절대경로) |
-| `sw.js` | 서비스 워커 (`secretary-inbox-v2.2`, network-first `no-store`, `secretary-inbox-*` 캐시만 정리) |
+| `sw.js` | 서비스 워커 (`secretary-inbox-v2.3`, network-first `no-store` + 타임아웃(HTML 3.5초·자산 4초) → 실패·지연·비정상 응답이면 캐시 폴백, `secretary-inbox-*` 캐시만 정리) |
 | `icons/` | 앱 아이콘 (`icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png`, `favicon-32.png`) — v2.1: 딥 포레스트~청록 배경·문서함 트레이·`靑林` 한자·똑띠(녹색)·단디(레드)·야무(블랙&화이트) 3색 점 (`work/secretary-inbox-tools/make_icons.py`) |
 
 수거·큐 동기화 스크립트(`collect.py`, v2.2)와 비밀 설정은 워크스페이스에만 두고 저장소에 올리지 않습니다(`.gitignore`). `collect.py push-queue --owner ttoktti|dandi|yamu`는 그 비서의 큐 방에만 `body_md`·`links`·`attachments`(로컬 파일을 AES-GCM-256으로 암호화해 `bridge-files`의 그 비서 큐 폴더에 업로드)를 실어 새 `rev` 행을 올리고, 그 비서 큐 방의 이전 큐 행만 정리합니다. 큐에서 빠진 항목의 첨부는 어느 방의 어떤 행도 더 이상 참조하지 않을 때만 정리합니다. 단디·야무가 직접 쓸 수 있는 최소 독립 업로드 가이드는 워크스페이스 `work/secretary-inbox-v22/agent-upload-guide.md`에 있습니다(저장소에 올리지 않음).
+
+## v2.3 — 흰 화면·스크롤 튐 수정
+
+- **20초 폴링은 실제로 바뀐 것만 다시 그립니다.** 지시 말풍선·코멘트 해시(`computeMsgsSig`), 비서별 큐 항목 해시(`computeItemsSig`), 코멘트 수(`computeCommentsSig`)가 이전과 다를 때만 지시 채팅·목록 카드를 갱신합니다. 변동이 없으면 열려 있는 상세 화면·목록을 건드리지 않습니다.
+- **상세 화면·HTML 미리보기는 재생성하지 않습니다.** 열린 항목의 서명(`detailItemSig`)이 그대로면 `fillDetail` 자체를 건너뛰고, 같은 탭을 다시 그리거나 이미 불러온 HTML 첨부를 다시 세팅하지 않습니다(`S.htmlLoadedKey`·`srcdoc` 유지). 탭을 본문↔미리보기로 오가도 같은 iframe을 그대로 씁니다. 코멘트가 추가·수정되면 코멘트 목록 영역만 새 말풍선을 이어 붙이거나 상태 표시만 바꿉니다(`renderDetailThread` 증분 갱신).
+- **상세 스크롤·보던 탭 위치 복원** — 상세를 닫을 때 `sessionStorage`(`secretary_inbox_detail_pos_v1`)에 항목별 스크롤 위치와 탭을 저장해, 같은 항목을 다시 열면 그 위치로 돌아갑니다. 목록 스크롤 위치도 `renderQueue`에서 보존합니다.
+- **흰 화면 원천 차단** — 서비스 워커 `secretary-inbox-v2.3`은 앱 셸을 network-first로 받되 HTML 3.5초·자산 4초 타임아웃을 두고, 실패·타임아웃·4xx/5xx면 캐시로 폴백합니다(폴백 응답 헤더 `X-Sec-Inbox-SW: cache`). HTML을 캐시로 폴백한 직후 20초 동안은 자산도 캐시로 즉시 응답합니다. `controllerchange` 자동 `location.reload()`는 보이는 목록 화면이고 상세·입력·첨부·모달·대기 메시지가 없을 때만 실행하고, 그 외에는 배너(`새 버전이 있어요 · 새로고침`)로만 알립니다.
+- **백그라운드 복귀** — `document.hidden`이면 폴링 타이머를 멈추고, `visibilitychange`·`pageshow(persisted)` 복귀 시 화면이 비었거나 깨진 상태면 되살린 뒤 조용히 1회 갱신합니다.
+- **안전 가드** — 초기화 예외·스크립트 실패 등으로 아무 화면도 표시되지 않으면(흰 화면) 9초 뒤 복구 안내(`다시 불러오기` 버튼)를 띄웁니다.

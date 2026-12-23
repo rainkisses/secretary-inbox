@@ -1030,7 +1030,7 @@ html[data-theme="dark"] .toast { background: #e6f1ec; color: #12251e; }
 html[data-theme="dark"] .toast .toast-act { color: #0f5c3b; }
 
 /* ════════════════════════════════════════════════════════════════
-   靑林밀린업무방 v2.2 — 靑林컴퍼니 임시저장소 · 비서별 독립 큐 · 상세 보기 · 본문/미리보기/코멘트
+   靑林밀린업무방 v2.3 — 靑林컴퍼니 임시저장소 · 비서별 독립 큐 · 상세 보기 · 본문/미리보기/코멘트
    ════════════════════════════════════════════════════════════════ */
 .sub .co-name { color: var(--brand-deep); font-weight: 700; }
 .sub-sep { opacity: 0.5; }
@@ -1394,3 +1394,87 @@ html[data-theme="dark"] .toast .toast-act { color: #0f5c3b; }
 }
 #dInput:focus { border-color: var(--brand); }
 #dInput::placeholder { color: var(--muted); opacity: 0.85; }
+
+/* ════════════════════════════════════════════════════════════════
+   靑林밀린업무방 v2.3 — 새 버전 배너 · 흰 화면 안전 가드(복구 안내)
+   ════════════════════════════════════════════════════════════════ */
+.update-banner {
+  position: fixed;
+  top: calc(env(safe-area-inset-top) + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 24px);
+  padding: 8px 10px 8px 14px;
+  border-radius: 999px;
+  background: #12251e;
+  color: #f2fbf1;
+  font-size: 12.5px;
+  font-weight: 650;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+}
+html[data-theme="dark"] .update-banner { background: #e6f1ec; color: #12251e; }
+.update-banner .ub-text { white-space: nowrap; }
+.update-banner .ub-btn {
+  flex: none;
+  border: 0;
+  border-radius: 999px;
+  padding: 6px 11px;
+  background: #22c55e;
+  color: #06210f;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+}
+html[data-theme="dark"] .update-banner .ub-btn { background: #0f5c3b; color: #f2fbf1; }
+.update-banner .ub-x {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  opacity: 0.7;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.fatal {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  overflow-y: auto;
+  background: var(--bg);
+}
+.fatal-card {
+  width: 100%;
+  max-width: 420px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 26px 20px 22px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 24px;
+  box-shadow: var(--shadow);
+}
+.fatal-co {
+  margin: 12px 0 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--brand-deep);
+}
+.fatal-title { margin: 10px 0 6px; font-size: 19px; font-weight: 800; }
+.fatal-desc { margin: 0 0 4px; font-size: 13.5px; color: var(--muted); line-height: 1.6; }
+.fatal .btn { margin-top: 14px; }

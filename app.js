@@ -1,4 +1,4 @@
-/* 靑林밀린업무방 v2.2 — 靑林컴퍼니 임시저장소.
+/* 靑林밀린업무방 v2.3 — 靑林컴퍼니 임시저장소.
  * 똑띠·단디·야무가 올린 확인 대기 항목(본문·HTML 미리보기·PDF·이미지·참고 링크)과
  * 항목 전용 코멘트·지시를 한곳에 모아 두는 종단간 암호화 확인함.
  * - 클라이언트에서 AES-GCM-256으로 암호화해 Supabase(bridge_messages / bridge-files)에 저장
@@ -8,6 +8,9 @@
  *   (room_hash = SHA-256("secretary-inbox-v1:" + secret + ":queue:ttoktti|dandi|yamu"))
  *   → 한 비서가 자기 큐를 올리거나 고칠 때 다른 비서의 큐 행은 건드리지 않는다.
  *   → 화면에서는 3개 큐를 합쳐 한 목록(전체/똑띠/단디/야무)으로 보여 준다.
+ * - v2.3: 20초 폴링은 실제로 바뀐 것(해시 시그니처)만 다시 그린다.
+ *   → 열린 상세 화면·HTML 미리보기 iframe(srcdoc)·스크롤 위치를 재렌더로 건드리지 않는다.
+ *   → 상세 코멘트는 새 코멘트만 아래에 이어 붙이고, 상세 스크롤·탭 위치는 다시 열 때 복원한다.
  * - 전용 키(secret, base64url 32바이트)는 최초 접속 URL의 #key= 프래그먼트로만 받아 localStorage에 저장
  * - 이 파일에는 secret을 절대 넣지 않는다.
  */
@@ -35,6 +38,7 @@
     installLS: 'secretary_inbox_install_v1',
     tabLS: 'secretary_inbox_tab_v1',
     toLS: 'secretary_inbox_to_v1',
+    detailPosSS: 'secretary_inbox_detail_pos_v1',   // v2.3: 항목별 상세 스크롤·탭 위치 (sessionStorage)
     idbName: 'secretary-inbox-v1',
     idbStore: 'outbox'
   };
@@ -98,7 +102,23 @@
     toastAction: null,
     undoTimer: null,
     pollTimer: null,
-    retryTimer: null
+    retryTimer: null,
+    pullBusy: false,
+    booting: false,
+    eventsBound: false,
+    // v2.3: 폴링에서 실제 변동 여부를 비교하는 시그니처
+    sigMsgs: '',
+    sigItems: '',
+    sigCmt: '',
+    // v2.3: 상세 화면 상태(재렌더 방지·위치 보존)
+    detailSig: '',
+    detailTabsKey: '',
+    threadSig: '',
+    threadRendered: '',
+    htmlLoadedKey: '',
+    preferDetailTab: null,
+    detailScrollY: 0,
+    detailRestore: null
   };
 
   /* ================= 유틸 ================= */
@@ -129,6 +149,12 @@
   }
   function msgTime(m) { return m.createdAt ? Date.parse(m.createdAt) : m.ts; }
   function truncate(s, n) { s = String(s || ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+  function strHash(s) {
+    s = String(s == null ? '' : s);
+    let h = 5381;
+    for (let i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+    return h.toString(36) + '.' + s.length;
+  }
 
   function normOwner(v) {
     const raw = String(v == null ? '' : v).trim();
@@ -653,10 +679,52 @@
     return !!(ack && m.createdAt && Date.parse(m.createdAt) <= ack.upto);
   }
 
+  /* ================= 변동 감지 시그니처 (v2.3) ================= */
+  // 폴링 때마다 통째로 다시 그리지 않기 위해, 실제로 바뀐 경우에만 다른 문자열이 되게 한다.
+  function computeMsgsSig() {
+    const ack = latestAck();
+    let s = 'A' + (ack ? (ack.rowId + ':' + ack.upto) : '') + '|';
+    for (const m of S.messages) {
+      s += [m.localId, m.id || '', m.kind, m.status, m.to, m.itemId || '', m.itemTitle || '',
+            strHash(m.text), m.ts, m.createdAt || '', m.filePath || '', m.name || '', m.mime || '',
+            m.size || 0, m.fileSize || 0].join(',') + ';';
+    }
+    return s;
+  }
+  function computeItemsSig() {
+    let s = '';
+    if (!S.queues) return s;
+    for (const o of OWNERS) {
+      const st = S.queues[o];
+      if (!st) continue;
+      s += o + ':' + st.rev + ':' + (st.updatedAt || '') + ':' + (st.rowId || '') + '|';
+      for (const it of st.items) {
+        s += [it.id, it.owner, it.title, it.memo, it.link, it.linkLabel, it.addedAt,
+              strHash(it.body_md || ''),
+              (it.links || []).map(function (l) { return l.url + '~' + l.label; }).join('^'),
+              (it.attachments || []).map(function (a) {
+                return [a.id, a.name, a.mime, a.size, a.storage_path, a.iv, a.preview_type].join('~');
+              }).join('^')
+        ].join(',') + ';';
+      }
+      s += '#';
+    }
+    return s;
+  }
+  function computeCommentsSig() {
+    const counts = {};
+    for (const m of S.messages) {
+      if (m.itemId) counts[m.itemId] = (counts[m.itemId] || 0) + 1;
+    }
+    return JSON.stringify(counts);
+  }
+
   /* ================= 불러오기(pull) ================= */
   async function pull() {
     if (!S.cryptoKey || !S.roomHash) return false;
     if (!navigator.onLine) { S.online = false; updateConn(); return false; }
+    if (S.pullBusy) return false;
+    S.pullBusy = true;
     try {
       const hashes = [S.roomHash].concat(OWNERS.map(function (o) { return S.queues[o].roomHash; }));
       const groups = await Promise.all(hashes.map(function (h) { return fetchRoomRows(h); }));
@@ -784,9 +852,22 @@
       S.dbError = false;
       S.online = true;
       persist();
-      render();
-      renderQueue();
-      updateCounts();
+
+      // v2.3: 실제로 바뀐 것만 다시 그린다.
+      // 같은 데이터로 목록·상세·미리보기 iframe(srcdoc)을 재생성하지 않아 스크롤이 튀지 않는다.
+      const msgsSig = computeMsgsSig();
+      const itemsSig = computeItemsSig();
+      const cmtSig = computeCommentsSig();
+      const msgsChanged = msgsSig !== S.sigMsgs;
+      const itemsChanged = itemsSig !== S.sigItems;
+      const cmtChanged = cmtSig !== S.sigCmt;
+      S.sigMsgs = msgsSig;
+      S.sigItems = itemsSig;
+      S.sigCmt = cmtSig;
+
+      if (msgsChanged) render();                       // 지시 채팅 목록만
+      if (itemsChanged || cmtChanged) renderQueue();   // 카드 배지·목록 (스크롤은 보존)
+      if (msgsChanged || itemsChanged || cmtChanged) updateCounts();
       updateConn();
       if (S.detailId) syncDetailAfterPull();
       return true;
@@ -795,6 +876,8 @@
       if (/^HTTP_/.test(msg)) S.dbError = true; else S.online = false;
       updateConn();
       return false;
+    } finally {
+      S.pullBusy = false;
     }
   }
 
@@ -1144,7 +1227,7 @@
     const wrap = document.createElement('div');
     wrap.className = 'q-empty';
     const img = document.createElement('img');
-    img.src = '/secretary-inbox/icons/icon-192.png?v=2.2';
+    img.src = '/secretary-inbox/icons/icon-192.png?v=2.3';
     img.alt = '';
     img.width = 64; img.height = 64;
     const t = document.createElement('p');
@@ -1271,14 +1354,16 @@
   function renderQueue() {
     const list = $('queueList');
     if (!list) return;
+    const prevTop = list.scrollTop;              // v2.3: 목록을 다시 그려도 스크롤 위치 보존
     const items = S.filter === 'all' ? S.items : S.items.filter(function (x) { return x.owner === S.filter; });
     list.textContent = '';
-    if (!items.length) { list.appendChild(buildQueueEmpty()); return; }
+    if (!items.length) { list.appendChild(buildQueueEmpty()); list.scrollTop = prevTop; return; }
     items.forEach(function (it) { list.appendChild(buildCard(it)); });
     const foot = document.createElement('p');
     foot.className = 'q-foot';
     foot.textContent = '靑林컴퍼니 · 임시저장소 · AES-GCM-256 종단간 암호화';
     list.appendChild(foot);
+    list.scrollTop = prevTop;
   }
 
   /* ================= 그리기 — 지시 채팅 ================= */
@@ -1298,7 +1383,7 @@
     wrap.className = 'empty';
     wrap.innerHTML =
       '<span class="brand-ico brand-ico-lg" aria-hidden="true">' +
-      '<img src="/secretary-inbox/icons/icon-192.png?v=2.2" alt="" width="96" height="96"/>' +
+      '<img src="/secretary-inbox/icons/icon-192.png?v=2.3" alt="" width="96" height="96"/>' +
       '</span>' +
       '<p class="e-title">비서단에게 남길 지시를<br>여기에 적어 두세요.</p>' +
       '<p class="e-sub">보내는 즉시 암호화되어 저장되고, 똑띠가 확인해 전달합니다.</p>';
@@ -1415,7 +1500,7 @@
     const msgs = S.messages.slice().sort(function (a, b) { return msgTime(a) - msgTime(b); });
     if (!msgs.length) {
       inner.appendChild(buildEmpty());
-      if (S.detailId) renderDetailThread();
+      if (S.detailId) syncDetailThread();
       return;
     }
     let lastDay = '';
@@ -1442,7 +1527,7 @@
         }
       }
     });
-    if (S.detailId) renderDetailThread();
+    if (S.detailId) syncDetailThread();
   }
 
   function renderCtxBar() {
@@ -1595,6 +1680,66 @@
     if (!S.detailId) return null;
     return S.items.find(function (x) { return x.id === S.detailId; }) || null;
   }
+  function attKeyOf(att) { return att ? (String(att.id || '') + '|' + String(att.storage_path || '')) : ''; }
+  function tabsKeyOf(tabs) {
+    return tabs.map(function (t) { return t.key + ':' + t.label; }).join('|');
+  }
+  function detailItemSig(it) {
+    return JSON.stringify([
+      it.id, it.owner, it.title, it.memo, it.link, it.linkLabel, it.addedAt,
+      strHash(it.body_md || ''),
+      (it.links || []).map(function (l) { return [l.url, l.label]; }),
+      (it.attachments || []).map(function (a) {
+        return [a.id, a.name, a.mime, a.size, a.storage_path, a.iv, a.preview_type];
+      })
+    ]);
+  }
+  function threadSigOf(itemId) {
+    const ack = latestAck();
+    const msgs = commentsOf(itemId).sort(function (a, b) { return msgTime(a) - msgTime(b); });
+    let s = 'A' + (ack ? (ack.rowId + ':' + ack.upto) : '') + '|';
+    for (const m of msgs) {
+      s += [m.localId, m.id || '', m.kind, m.status, m.to, m.ts, m.createdAt || '',
+            strHash(m.text), m.itemId || '', m.itemTitle || '', m.name || '', m.size || 0, m.fileSize || 0].join(',') + ';';
+    }
+    return s;
+  }
+  // v2.3: 같은 항목을 다시 열 때 상세 스크롤 위치·보던 탭을 되살린다(sessionStorage, 탭 세션 동안만).
+  function detailPosReadAll() {
+    try { return JSON.parse(sessionStorage.getItem(CFG.detailPosSS) || '{}') || {}; } catch (e) { return {}; }
+  }
+  function loadDetailPos(id) {
+    const all = detailPosReadAll();
+    const p = all && all[id];
+    if (!p || typeof p !== 'object') return null;
+    return { scrollTop: Math.max(0, Number(p.scrollTop) || 0), tab: typeof p.tab === 'string' ? p.tab : null };
+  }
+  function saveDetailPos(id, tab, scrollTop) {
+    if (!id) return;
+    try {
+      const all = detailPosReadAll();
+      all[id] = { scrollTop: Math.max(0, Number(scrollTop) || 0), tab: tab || null, ts: Date.now() };
+      const ids = Object.keys(all);
+      if (ids.length > 30) {
+        ids.sort(function (a, b) { return (all[a].ts || 0) - (all[b].ts || 0); });
+        for (let i = 0; i < ids.length - 30; i++) delete all[ids[i]];
+      }
+      sessionStorage.setItem(CFG.detailPosSS, JSON.stringify(all));
+    } catch (e) { /* ignore */ }
+  }
+  function restoreDetailScrollSoon() {
+    if (!S.detailRestore) return;
+    const y = S.detailRestore.y;
+    requestAnimationFrame(function () {
+      const sc = $('detailScroll');
+      if (sc && S.detailRestore) sc.scrollTop = y;
+    });
+    setTimeout(function () {
+      const sc = $('detailScroll');
+      if (sc && S.detailRestore) sc.scrollTop = y;
+      S.detailRestore = null;
+    }, 150);
+  }
   function detailTabsFor(it) {
     const tabs = [];
     if (it.body_md) tabs.push({ key: 'body', label: '본문', ico: 'body' });
@@ -1623,18 +1768,34 @@
     const it = S.items.find(function (x) { return x.id === id; });
     if (!it) return;
     clearDetailPending();
+    const pos = loadDetailPos(id);
     S.detailId = id;
     S.detailTab = null;
     S.detailAtt = null;
+    S.detailSig = '';
+    S.detailTabsKey = '';
+    S.threadSig = '';
+    S.threadRendered = '';
+    S.htmlLoadedKey = '';
+    S.preferDetailTab = pos ? pos.tab : null;
+    S.detailScrollY = pos ? pos.scrollTop : 0;
+    S.detailRestore = { y: S.detailScrollY };
     $('detailView').hidden = false;
     fillDetail(it, false);
-    renderDetailThread();
+    syncDetailThread(true);
     updateDetailSend();
     const sc = $('detailScroll');
-    if (sc) sc.scrollTop = 0;
+    if (sc) sc.scrollTop = S.detailScrollY;
+    restoreDetailScrollSoon();
   }
   function closeDetail() {
+    if (S.detailId) {
+      const sc = $('detailScroll');
+      saveDetailPos(S.detailId, S.detailTab, (S.detailScrollY != null ? S.detailScrollY : (sc ? sc.scrollTop : 0)));
+    }
     S.detailId = null; S.detailTab = null; S.detailAtt = null;
+    S.detailSig = ''; S.detailTabsKey = ''; S.threadSig = ''; S.threadRendered = '';
+    S.htmlLoadedKey = ''; S.preferDetailTab = null; S.detailRestore = null;
     $('detailView').hidden = true;
     clearDetailPending();
     const f = $('htmlFrame'); if (f) f.removeAttribute('srcdoc');
@@ -1645,8 +1806,11 @@
     if (!S.detailId) return;
     const it = detailItem();
     if (!it) { closeDetail(); return; }
-    renderDetailThread();
-    fillDetail(it, true);
+    // v2.3: 항목 내용이 실제로 바뀐 경우에만 부분 갱신.
+    // 같은 항목·같은 HTML 첨부면 iframe srcdoc 을 건드리지 않는다 (selectDetailTab 내부에서 가드).
+    const sig = detailItemSig(it);
+    if (sig !== S.detailSig) fillDetail(it, true);
+    syncDetailThread();
   }
   function fillDetail(it, keepTab) {
     $('detailTitle').textContent = it.title;
@@ -1683,22 +1847,28 @@
     const tabs = detailTabsFor(it);
     S.detailTabsList = tabs;
     const nav = $('detailTabs');
-    nav.textContent = '';
+    const tkey = tabsKeyOf(tabs);
+    if (tkey !== S.detailTabsKey) {
+      nav.textContent = '';
+      tabs.forEach(function (t) {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'dtab'; b.dataset.tab = t.key;
+        b.setAttribute('role', 'tab');
+        b.innerHTML = CB_ICON[t.ico] || '';
+        const sp = document.createElement('span'); sp.textContent = t.label;
+        b.appendChild(sp);
+        nav.appendChild(b);
+      });
+      S.detailTabsKey = tkey;
+    }
     nav.hidden = !tabs.length;
-    tabs.forEach(function (t) {
-      const b = document.createElement('button');
-      b.type = 'button'; b.className = 'dtab'; b.dataset.tab = t.key;
-      b.setAttribute('role', 'tab');
-      b.innerHTML = CB_ICON[t.ico] || '';
-      const sp = document.createElement('span'); sp.textContent = t.label;
-      b.appendChild(sp);
-      nav.appendChild(b);
-    });
     let key = keepTab ? S.detailTab : null;
+    if (S.preferDetailTab && tabs.some(function (t) { return t.key === S.preferDetailTab; })) key = S.preferDetailTab;
+    S.preferDetailTab = null;
     if (!key || !tabs.some(function (t) { return t.key === key; })) key = tabs.length ? tabs[0].key : null;
-    S.detailTab = null;
-    if (key) selectDetailTab(key);
-    else hideAllPanes();
+    if (key) selectDetailTab(key, { force: !!keepTab });
+    else { S.detailTab = null; hideAllPanes(); }
+    S.detailSig = detailItemSig(it);
   }
   async function getAttBlob(att) {
     const key = att.storage_path;
@@ -1724,18 +1894,41 @@
     if (c.text == null) c.text = dec.decode(c.bytes);
     return c.text;
   }
-  async function selectDetailTab(key) {
-    if (!S.detailId) return;
-    const it = detailItem();
-    if (!it) return;
-    const tab = S.detailTabsList.find(function (t) { return t.key === key; });
-    if (!tab) return;
-    S.detailTab = key;
+  function setDetailTabButtons(key) {
     document.querySelectorAll('#detailTabs .dtab').forEach(function (b) {
       const on = b.dataset.tab === key;
       b.classList.toggle('on', on);
       b.setAttribute('aria-selected', on ? 'true' : 'false');
     });
+  }
+  function detailPaneLoaded(key) {
+    if (key === 'body') return !$('paneBody').hidden;
+    if (key === 'images') return !$('paneImages').hidden;
+    if (key === 'files') return !$('paneFiles').hidden;
+    return false;
+  }
+  async function selectDetailTab(key, opts) {
+    if (!S.detailId) return;
+    const it = detailItem();
+    if (!it) return;
+    const tab = S.detailTabsList.find(function (t) { return t.key === key; });
+    if (!tab) return;
+    const force = !!(opts && opts.force);
+    setDetailTabButtons(key);
+    const frame = $('htmlFrame');
+    // v2.3: 같은 탭을 다시 그리거나 이미 불러온 HTML 미리보기를 다시 만들지 않는다.
+    // (srcdoc 재설정은 iframe 문서를 새로 만들어 읽던 위치를 맨 위로 되돌린다.)
+    if (!force && S.detailTab === key) {
+      if (detailPaneLoaded(key)) return;
+      if (tab.att && tab.att.preview_type === 'html' && S.htmlLoadedKey === attKeyOf(tab.att) && frame.getAttribute('srcdoc') != null) {
+        S.detailAtt = tab.att;
+        hideAllPanes();
+        $('paneHtml').hidden = false;
+        return;
+      }
+      if (tab.att && tab.att.preview_type === 'pdf' && S.detailAtt && S.detailAtt.id === tab.att.id && !$('panePdf').hidden) return;
+    }
+    S.detailTab = key;
     hideAllPanes();
     const itemId = it.id;
     try {
@@ -1752,14 +1945,22 @@
         const att = tab.att;
         S.detailAtt = att;
         $('paneHtml').hidden = false;
-        const frame = $('htmlFrame');
-        frame.removeAttribute('srcdoc');
         frame.setAttribute('title', att.name || 'HTML 미리보기');
         $('btnHtmlDl').disabled = true; $('btnHtmlOpen').disabled = true;
+        if (S.htmlLoadedKey === attKeyOf(att) && frame.getAttribute('srcdoc') != null) {
+          // 같은 첨부가 이미 이 iframe 에 들어 있다 — 그대로 둔다
+          $('btnHtmlDl').disabled = false; $('btnHtmlOpen').disabled = false;
+          restoreDetailScrollSoon();
+          return;
+        }
+        S.htmlLoadedKey = '';
+        frame.removeAttribute('srcdoc');
         const text = await getAttText(att);
         if (S.detailId !== itemId || S.detailTab !== key) return;
         frame.srcdoc = stripScriptsForPreview(text);
+        S.htmlLoadedKey = attKeyOf(att);
         $('btnHtmlDl').disabled = false; $('btnHtmlOpen').disabled = false;
+        restoreDetailScrollSoon();
       } else if (tab.att && tab.att.preview_type === 'pdf') {
         const att = tab.att;
         S.detailAtt = att;
@@ -1839,20 +2040,85 @@
     }
   }
 
-  function renderDetailThread() {
+  function syncDetailThread(force) {
+    if (!S.detailId) return;
+    const sig = threadSigOf(S.detailId);
+    if (!force && sig === S.threadSig) return;
+    S.threadSig = sig;
+    renderDetailThread(!!force);
+  }
+  function updateMsgStatusEl(el, m, ack) {
+    const meta = el.querySelector('.meta');
+    if (!meta) return;
+    const st = statusInfo(m, ack);
+    let s = meta.querySelector('.st');
+    if (st.text) {
+      if (!s) {
+        s = document.createElement('span');
+        meta.insertBefore(s, meta.querySelector('.act') || null);
+      }
+      s.className = 'st ' + st.cls;
+      s.textContent = st.text;
+    } else if (s) s.remove();
+    const oldRetry = meta.querySelector('.act.retry');
+    const needRetry = (!m.id && m.status === 'failed');
+    if (needRetry && !oldRetry) {
+      const rt = document.createElement('button');
+      rt.type = 'button'; rt.className = 'act retry'; rt.dataset.act = 'retry'; rt.textContent = '다시 시도';
+      meta.insertBefore(rt, meta.querySelector('.act.del') || null);
+    } else if (!needRetry && oldRetry) {
+      oldRetry.remove();
+    }
+  }
+  function renderDetailThread(force) {
     const list = $('threadList');
     if (!list) return;
     const cnt = $('threadCount');
-    list.textContent = '';
     const id = S.detailId;
-    if (!id) { if (cnt) cnt.textContent = ''; return; }
+    if (!id) { list.textContent = ''; S.threadRendered = ''; if (cnt) cnt.textContent = ''; return; }
     const ack = latestAck();
     const msgs = commentsOf(id).sort(function (a, b) { return msgTime(a) - msgTime(b); });
     if (cnt) cnt.textContent = msgs.length ? msgs.length + '건' : '';
+    const prevMsgs = list.querySelectorAll(':scope > .msg');
+    const prevIds = Array.prototype.map.call(prevMsgs, function (el) { return el.dataset.id; });
+    const wantIds = msgs.map(function (m) { return m.localId; });
+    const prefixSame = prevIds.length <= wantIds.length && prevIds.every(function (lid, i) { return lid === wantIds[i]; });
+    const canAppend = !force && S.threadRendered === id && prefixSame;
+    if (canAppend) {
+      if (!msgs.length) return;   // 이미 ‘코멘트 없음’ 안내 상태
+      // v2.3: 이미 그려 둔 코멘트 말풍선은 그대로 두고, 상태 표시만 맞추고 새 코멘트만 이어 붙인다.
+      const byId = {};
+      Array.prototype.forEach.call(prevMsgs, function (el) { byId[el.dataset.id] = el; });
+      if (prevIds.length === 0) {
+        const e = list.querySelector('.thread-empty');
+        if (e) e.remove();
+      }
+      let lastDay = list.dataset.lastDay || '';
+      msgs.forEach(function (m, i) {
+        if (i < prevIds.length) {
+          const el = byId[m.localId];
+          if (el) updateMsgStatusEl(el, m, ack);
+          return;
+        }
+        const t = msgTime(m);
+        const day = ymd(t);
+        if (day !== lastDay) {
+          lastDay = day;
+          const sep = document.createElement('div'); sep.className = 'day-sep'; sep.textContent = dayLabel(t);
+          list.appendChild(sep);
+        }
+        list.appendChild(buildMsgEl(m, ack));
+      });
+      list.dataset.lastDay = lastDay;
+      return;
+    }
+    list.textContent = '';
+    S.threadRendered = id;
     if (!msgs.length) {
       const e = document.createElement('p'); e.className = 'thread-empty';
       e.textContent = '아직 코멘트가 없어요. 아래에 이 항목에 대한 지시나 자료를 바로 남겨 보세요.';
       list.appendChild(e);
+      list.dataset.lastDay = '';
       return;
     }
     let lastDay = '';
@@ -1866,6 +2132,7 @@
       }
       list.appendChild(buildMsgEl(m, ack));
     });
+    list.dataset.lastDay = lastDay;
   }
   function detailAutosize(el) {
     el.style.height = 'auto';
@@ -2140,6 +2407,8 @@
 
   /* ================= 키 없음 화면 ================= */
   function showGate(errMsg) {
+    window.__appBooted = true;
+    if (window.__hideFatal) window.__hideFatal();
     $('gate').hidden = false;
     $('appbar').hidden = true;
     $('tabs').hidden = true;
@@ -2165,10 +2434,12 @@
     }
     try { localStorage.setItem(CFG.keyLS, S.secret); } catch (e) {}
     $('keyInput').value = '';
-    enterApp();
+    await enterApp();
   }
 
   async function enterApp() {
+    window.__appBooted = true;
+    if (window.__hideFatal) window.__hideFatal();
     $('gate').hidden = true;
     $('appbar').hidden = false;
     $('tabs').hidden = false;
@@ -2208,9 +2479,14 @@
     startTimers();
   }
 
+  function stopTimers() {
+    if (S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = null; }
+    if (S.retryTimer) { clearInterval(S.retryTimer); S.retryTimer = null; }
+  }
   function startTimers() {
+    // v2.3: 백그라운드로 들어가면 stopTimers 로 완전히 멈춘다. 포그라운드 복귀 때 다시 시작.
     if (!S.pollTimer) S.pollTimer = setInterval(function () { if (!document.hidden) pull(); }, CFG.pollMs);
-    if (!S.retryTimer) S.retryTimer = setInterval(function () { retryPending(); }, CFG.retryMs);
+    if (!S.retryTimer) S.retryTimer = setInterval(function () { if (!document.hidden) retryPending(); }, CFG.retryMs);
   }
 
   /* ================= 이벤트 ================= */
@@ -2449,6 +2725,16 @@
     });
     $('btnInstallClose').addEventListener('click', function () { hideInstallBanner(true); });
 
+    // v2.3: 상세 스크롤 위치 기억(다시 열 때 복원·숨김 때 저장)
+    const dScroll = $('detailScroll');
+    if (dScroll) {
+      dScroll.addEventListener('scroll', function () { S.detailScrollY = dScroll.scrollTop; }, { passive: true });
+      const cancelRestore = function () { S.detailRestore = null; };
+      dScroll.addEventListener('touchstart', cancelRestore, { passive: true });
+      dScroll.addEventListener('wheel', cancelRestore, { passive: true });
+      dScroll.addEventListener('pointerdown', cancelRestore, { passive: true });
+    }
+
     window.addEventListener('online', function () {
       S.online = true;
       updateConn();
@@ -2458,8 +2744,27 @@
       S.online = false;
       updateConn();
     });
+    // v2.3: 백그라운드일 때 폴링을 멈추고, 포그라운드 복귀 시 조용히 1회 갱신 + 화면 복구 점검
     document.addEventListener('visibilitychange', function () {
-      if (!document.hidden && S.loaded) pull().then(retryPending);
+      if (document.hidden) {
+        stopTimers();
+        return;
+      }
+      if (!S.loaded) return;   // 초기화 미완이면 인라인 안전 가드가 복구 안내를 띄운다
+      repairAppIfBroken();
+      startTimers();
+      pull().then(retryPending);
+    });
+    // bfcache 복귀(pageshow persisted): 상태를 다시 확인하고 필요하면 화면을 복구한다
+    window.addEventListener('pageshow', function (e) {
+      if (!e.persisted) return;
+      if (S.loaded) {
+        repairAppIfBroken();
+        startTimers();
+        if (!document.hidden) pull().then(retryPending);
+      } else if (!S.booting) {
+        safeBoot();
+      }
     });
     window.addEventListener('keydown', function (e) {
       if (e.key !== 'Escape') return;
@@ -2484,14 +2789,65 @@
   }
   function registerSW() {
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/secretary-inbox/sw.js', { scope: '/secretary-inbox/' }).catch(function () {});
+      navigator.serviceWorker.register('/secretary-inbox/sw.js', { scope: '/secretary-inbox/', updateViaCache: 'none' }).catch(function () {});
+    }
+  }
+
+  function appBlankNow() {
+    const bar = $('appbar'), gate = $('gate'), fat = $('fatalView');
+    return (!bar || bar.hidden) && (!gate || gate.hidden) && (!fat || fat.hidden);
+  }
+  // v2.3: 새 서비스워커가 들어왔을 때 자동 새로고침해도 안전한지(읽던 상세·입력·첨부·모달·백그라운드가 아닐 때만).
+  window.__inboxCanAutoReload = function () {
+    try {
+      if (document.hidden || !S.loaded) return false;
+      const dv = $('detailView');
+      if (dv && !dv.hidden) return false;
+      if (S.pendingFiles.length || S.detailPending.length || S.itemCtx) return false;
+      const ae = document.activeElement;
+      if (ae && /^(INPUT|TEXTAREA)$/.test(ae.tagName)) return false;
+      const openModal = Array.prototype.some.call(document.querySelectorAll('.modal'), function (m) { return !m.hidden; });
+      if (openModal) return false;
+      const lb = $('lightbox');
+      if (lb && !lb.hidden) return false;
+      if (anyQueueDirty()) return false;
+      if (S.messages.some(function (m) { return !m.id && m.status !== 'saved'; })) return false;
+      return true;
+    } catch (e) { return false; }
+  };
+  // v2.3: 백그라운드 복귀 시 "화면이 비었거나 깨진 상태"만 조용히 되살린다.
+  function repairAppIfBroken() {
+    try {
+      const fat = $('fatalView');
+      if (fat && !fat.hidden) return;
+      if (!S.loaded) return;
+      if ($('appbar').hidden) $('appbar').hidden = false;
+      if ($('tabs').hidden) $('tabs').hidden = false;
+      if (S.tab === 'chat') {
+        if ($('chatView') && $('chatView').hidden) $('chatView').hidden = false;
+        const inner = $('chatInner');
+        if (inner && !inner.children.length) render();
+      } else {
+        if ($('queueView') && $('queueView').hidden) $('queueView').hidden = false;
+        const list = $('queueList');
+        if (list && !list.children.length) renderQueue();
+      }
+      if (S.detailId) {
+        const dv = $('detailView');
+        const it = detailItem();
+        if (!it) closeDetail();
+        else if (dv.hidden) { dv.hidden = false; if (!$('detailTitle').textContent) fillDetail(it, true); }
+        else if (!$('detailTitle').textContent) { fillDetail(it, true); syncDetailThread(true); }
+      }
+    } catch (err) {
+      console.error(err);
     }
   }
 
   async function boot() {
     loadSettings();
     setupInstall();
-    bindEvents();
+    if (!S.eventsBound) { bindEvents(); S.eventsBound = true; }
     registerSW();
 
     const hashKey = readHashKey();
@@ -2504,7 +2860,7 @@
       try { ok = await connect(hashKey); } catch (e) { ok = false; }
       if (ok) {
         try { localStorage.setItem(CFG.keyLS, S.secret); } catch (e) {}
-        enterApp();
+        await enterApp();
         return;
       }
       if (!secret) { showGate('링크의 키가 올바르지 않아요. 전용 키를 아래에 붙여넣어 주세요.'); return; }
@@ -2513,9 +2869,36 @@
     let ok = false;
     try { ok = await connect(secret); } catch (e) { ok = false; }
     if (!ok) { showGate('저장된 키가 올바르지 않아요. 전용 키를 다시 붙여넣어 주세요.'); return; }
-    enterApp();
+    await enterApp();
   }
 
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
-  else boot();
+  // v2.3: 초기화 예외가 나도 흰 화면 대신 복구 안내(‘다시 불러오기’)를 띄우는 최상위 가드
+  function reportFatal(msg) {
+    try {
+      if (window.__showFatal) window.__showFatal(msg || '화면을 준비하다가 문제가 생겼어요. 아래 ‘다시 불러오기’를 눌러 주세요.');
+    } catch (e) { /* ignore */ }
+  }
+  async function safeBoot() {
+    if (S.booting) return;
+    S.booting = true;
+    try {
+      await boot();
+    } catch (err) {
+      console.error(err);
+      reportFatal();
+    } finally {
+      S.booting = false;
+    }
+  }
+  window.addEventListener('error', function () {
+    if (S.loaded) return;
+    if (appBlankNow()) reportFatal();
+  });
+  window.addEventListener('unhandledrejection', function () {
+    if (S.loaded) return;
+    if (appBlankNow()) reportFatal();
+  });
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', safeBoot);
+  else safeBoot();
 })();

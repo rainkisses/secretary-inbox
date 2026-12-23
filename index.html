@@ -7,15 +7,15 @@
 <meta name="theme-color" content="#0b1411" media="(prefers-color-scheme: dark)" />
 <meta name="description" content="靑林밀린업무방 — 靑林컴퍼니 비서단(똑띠·단디·야무)이 각자 자기 큐에 올린 확인 대기 항목과 본문·미리보기·코멘트를 한곳에 모아 보는 종단간 암호화 임시저장소" />
 <title>靑林밀린업무방</title>
-<link rel="manifest" href="/secretary-inbox/manifest.webmanifest?v=2.2" />
-<link rel="icon" type="image/png" sizes="32x32" href="/secretary-inbox/icons/favicon-32.png?v=2.2" />
-<link rel="apple-touch-icon" href="/secretary-inbox/icons/apple-touch-icon.png?v=2.2" />
+<link rel="manifest" href="/secretary-inbox/manifest.webmanifest?v=2.3" />
+<link rel="icon" type="image/png" sizes="32x32" href="/secretary-inbox/icons/favicon-32.png?v=2.3" />
+<link rel="apple-touch-icon" href="/secretary-inbox/icons/apple-touch-icon.png?v=2.3" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="default" />
 <meta name="apple-mobile-web-app-title" content="靑林밀린업무방" />
 <meta name="mobile-web-app-capable" content="yes" />
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css" />
-<link rel="stylesheet" href="/secretary-inbox/style.css?v=2.2" />
+<link rel="stylesheet" href="/secretary-inbox/style.css?v=2.3" />
 <script>
   (function () {
     try {
@@ -33,7 +33,7 @@
   <!-- 앱 설치 배너 -->
   <div class="install-banner" id="installBanner" hidden>
     <span class="ib-ico" aria-hidden="true">
-      <img src="/secretary-inbox/icons/icon-192.png?v=2.2" alt="" width="26" height="26" />
+      <img src="/secretary-inbox/icons/icon-192.png?v=2.3" alt="" width="26" height="26" />
     </span>
     <p class="ib-text" id="installText">홈 화면에 <strong>靑林밀린업무방</strong> 앱으로 설치해 두세요.</p>
     <button type="button" class="ib-btn" id="btnInstall">앱 설치</button>
@@ -44,7 +44,7 @@
   <header class="appbar" id="appbar" hidden>
     <div class="brand">
       <span class="brand-ico" aria-hidden="true">
-        <img src="/secretary-inbox/icons/icon-192.png?v=2.2" alt="" width="38" height="38" />
+        <img src="/secretary-inbox/icons/icon-192.png?v=2.3" alt="" width="38" height="38" />
       </span>
       <div class="brand-text">
         <h1 class="title">靑林밀린업무방</h1>
@@ -79,7 +79,7 @@
   <section class="gate" id="gate" hidden>
     <div class="gate-card">
       <span class="brand-ico brand-ico-lg" aria-hidden="true">
-        <img src="/secretary-inbox/icons/icon-192.png?v=2.2" alt="" width="104" height="104" />
+        <img src="/secretary-inbox/icons/icon-192.png?v=2.3" alt="" width="104" height="104" />
       </span>
       <p class="gate-co">靑林컴퍼니 · 임시저장소</p>
       <h2 class="gate-title">전용 링크로 한 번만 열어 주세요</h2>
@@ -89,7 +89,7 @@
       <textarea id="keyInput" class="gate-input" rows="2" placeholder="전용 키를 붙여넣으세요" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
       <p class="gate-err" id="keyErr" role="alert" hidden></p>
       <button type="button" class="btn primary full" id="btnKeySave">저장하고 시작</button>
-      <p class="gate-foot">靑林밀린업무방 v2.2 · 靑林컴퍼니</p>
+      <p class="gate-foot">靑林밀린업무방 v2.3 · 靑林컴퍼니</p>
     </div>
   </section>
 
@@ -297,7 +297,7 @@
       <button type="button" class="hbtn" id="btnCopyAll">전체 복사</button>
     </div>
     <div class="set-note">
-      <p><strong>靑林밀린업무방 v2.2</strong> · 靑林컴퍼니 임시저장소</p>
+      <p><strong>靑林밀린업무방 v2.3</strong> · 靑林컴퍼니 임시저장소</p>
       <p>항목 카드를 탭하면 <strong>본문·HTML 미리보기·PDF·이미지</strong>를 열고, 그 자리에서 항목 전용 코멘트를 남길 수 있어요.</p>
       <p>보내는 즉시 이 기기에서 AES-GCM으로 암호화되어 저장되고, 똑띠가 수거해 갑니다.</p>
       <p>똑띠·단디·야무는 각자 <strong>자기 전용 칸</strong>에 직접 올리고, 이 화면에서는 세 칸을 합쳐 <strong>전체 / 똑띠 / 단디 / 야무</strong>로 보여 줍니다. 한 비서가 올려도 다른 비서의 항목은 건드리지 않아요.</p>
@@ -339,16 +339,84 @@
   <button type="button" class="toast-act" id="toastAct" hidden>되돌리기</button>
 </div>
 
+<!-- 새 버전 안내 (자동 리로드 금지 — 읽던 화면을 지키기 위해 배너로만 알림) -->
+<div class="update-banner" id="updateBanner" role="status" aria-live="polite" hidden>
+  <span class="ub-text">새 버전이 있어요</span>
+  <button type="button" class="ub-btn" id="btnUpdateReload">새로고침</button>
+  <button type="button" class="ub-x" id="btnUpdateClose" aria-label="새 버전 안내 닫기">✕</button>
+</div>
+
+<!-- 초기화 실패·흰 화면 안전 가드 -->
+<section class="fatal" id="fatalView" role="alert" hidden>
+  <div class="fatal-card">
+    <span class="brand-ico brand-ico-lg" aria-hidden="true">
+      <img src="/secretary-inbox/icons/icon-192.png?v=2.3" alt="" width="88" height="88" />
+    </span>
+    <p class="fatal-co">靑林컴퍼니 · 임시저장소</p>
+    <h2 class="fatal-title">화면을 불러오지 못했어요</h2>
+    <p class="fatal-desc" id="fatalMsg">잠시 연결이 불안정했어요. 아래 ‘다시 불러오기’를 눌러 주세요. 저장해 둔 내용은 그대로 남아 있어요.</p>
+    <button type="button" class="btn primary full" id="btnFatalReload">다시 불러오기</button>
+  </div>
+</section>
+
 <script>
-  if ('serviceWorker' in navigator) {
-    window.__swHadController = !!navigator.serviceWorker.controller;
-    navigator.serviceWorker.addEventListener('controllerchange', function () {
-      if (!window.__swHadController || window.__swRefreshing) return;
-      window.__swRefreshing = true;
-      window.location.reload();
+  (function () {
+    var $ = function (id) { return document.getElementById(id); };
+    window.__appBooted = false;
+    window.__showFatal = function (msg) {
+      var f = $('fatalView'); if (!f) return;
+      if (msg) { var m = $('fatalMsg'); if (m) m.textContent = msg; }
+      f.hidden = false;
+    };
+    window.__hideFatal = function () { var f = $('fatalView'); if (f) f.hidden = true; };
+    var rb = $('btnFatalReload');
+    if (rb) rb.addEventListener('click', function () { location.reload(); });
+
+    // 흰 화면(아무 화면도 안 보이는 상태) 안전 가드: 초기화가 멈춘 채 9초가 지나면 복구 안내를 띄운다.
+    function appBlank() {
+      var bar = $('appbar'), gate = $('gate'), fat = $('fatalView');
+      return (!bar || bar.hidden) && (!gate || gate.hidden) && (!fat || fat.hidden);
+    }
+    function guardBlank() {
+      if (!window.__appBooted && appBlank()) window.__showFatal();
+    }
+    setTimeout(guardBlank, 9000);
+    window.addEventListener('pageshow', function (e) { if (e.persisted) setTimeout(guardBlank, 1200); });
+
+    // 새 버전: controllerchange 로 자동 리로드하지 않는다 — 배너로만 알리고, 누르면 그때 새로고침.
+    function showSwBanner() {
+      var b = $('updateBanner'); if (!b) return;
+      if (document.hidden) { window.__pendingSwUpdate = true; return; }
+      b.hidden = false;
+    }
+    window.__showSwBanner = showSwBanner;
+    if ('serviceWorker' in navigator) {
+      var had = !!navigator.serviceWorker.controller;
+      navigator.serviceWorker.addEventListener('controllerchange', function () {
+        if (!had) { had = true; return; }   // 첫 등록 직후 claim 은 새 버전이 아님
+        // 안전할 때만(보이는 목록 화면·상세/입력/첨부/모달 없음) 자동 새로고침, 그 외에는 배너로만 안내
+        try {
+          if (!document.hidden && typeof window.__inboxCanAutoReload === 'function' && window.__inboxCanAutoReload()) {
+            window.__swReloading = true;
+            location.reload();
+            return;
+          }
+        } catch (e) { /* 배너로 */ }
+        showSwBanner();
+      });
+    }
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) {
+        setTimeout(guardBlank, 1200);
+        if (window.__pendingSwUpdate) { window.__pendingSwUpdate = false; showSwBanner(); }
+      }
     });
-  }
+    var ub = $('btnUpdateReload');
+    if (ub) ub.addEventListener('click', function () { window.__swReloading = true; location.reload(); });
+    var ux = $('btnUpdateClose');
+    if (ux) ux.addEventListener('click', function () { var b = $('updateBanner'); if (b) b.hidden = true; });
+  })();
 </script>
-<script src="/secretary-inbox/app.js?v=2.2"></script>
+<script src="/secretary-inbox/app.js?v=2.3"></script>
 </body>
 </html>
