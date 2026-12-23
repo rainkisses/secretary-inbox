@@ -1,4 +1,4 @@
-# 靑林밀린업무방 (secretary-inbox) v2.0
+# 靑林밀린업무방 (secretary-inbox) v2.1
 
 **靑林컴퍼니 임시저장소** — 똑띠·단디·야무가 올린 **확인 대기 항목**과 그 항목의 **본문·HTML 미리보기·PDF·이미지·참고 링크**, 그리고 거기에 바로 남기는 **항목 전용 코멘트**를 한곳에 모아 두는 종단간 암호화 PWA입니다.
 
@@ -10,7 +10,7 @@
 
 ## 화면
 
-- **밀린 업무** — `전체` / `똑띠`(초록 `#22a559`) / `단디`(파랑 `#2563eb`) / `야무`(앰버 `#d97706`) 필터 칩과 건수 배지, 항목 카드.
+- **밀린 업무** — `전체` / `똑띠`(녹색 `#16A34A`·다크 `#22C55E`) / `단디`(레드 `#E11D48`·다크 `#F43F5E`) / `야무`(블랙&화이트 `#111827`·`#F8FAFC`, 다크에서는 반전) 필터 칩과 건수 배지, 항목 카드.
   - 카드에는 내용에 따라 **`본문 있음` / `HTML 미리보기` / `PDF` / `이미지 N장` / `파일 N` / `코멘트 N`** 배지가 붙습니다.
   - **카드를 탭하면 상세 보기 화면**이 열립니다. 카드 아래 `지시·자료 남기기`는 기존처럼 `지시 채팅`으로 넘어갑니다.
   - `완료 · 삭제`하면 목록에서 바로 빠지고, 암호화 저장소의 큐 상태도 함께 갱신됩니다. 6초 동안 `되돌리기`로 되살릴 수 있습니다.
@@ -60,7 +60,7 @@
 | `style.css` | 테마·스타일 (한글 `word-break: keep-all`, 상세·마크다운·갤러리·스레드) |
 | `app.js` | 암호화·저장·큐 동기화·상세 보기·마크다운 렌더·스레드·UI 로직 |
 | `manifest.webmanifest` | PWA 매니페스트 (`靑林밀린업무방`, `/secretary-inbox/` 절대경로) |
-| `sw.js` | 서비스 워커 (`secretary-inbox-v2.0`, network-first `no-store`, `secretary-inbox-*` 캐시만 정리) |
-| `icons/` | 앱 아이콘 (`icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png`, `favicon-32.png`) |
+| `sw.js` | 서비스 워커 (`secretary-inbox-v2.1`, network-first `no-store`, `secretary-inbox-*` 캐시만 정리) |
+| `icons/` | 앱 아이콘 (`icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png`, `favicon-32.png`) — v2.1: 딥 포레스트~청록 배경·문서함 트레이·`靑林` 한자·똑띠(녹색)·단디(레드)·야무(블랙&화이트) 3색 점 (`work/secretary-inbox-tools/make_icons.py`) |
 
 수거·큐 동기화 스크립트(`collect.py`)와 비밀 설정은 워크스페이스에만 두고 저장소에 올리지 않습니다(`.gitignore`). `collect.py push-queue`는 `body_md`·`links`·`attachments`(로컬 파일을 AES-GCM-256으로 암호화해 `bridge-files`에 업로드)를 큐에 실을 수 있고, 큐에서 빠진 항목의 첨부는 더 이상 참조하지 않을 때만 정리합니다.

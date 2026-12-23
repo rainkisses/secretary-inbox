@@ -18,23 +18,29 @@
   --meta: #6a7d75;
   --ok: #1a7b45;
   --wait: #8a6410;
-  --amber-bg: #fff3d1;
   --danger: #c4403a;
   --danger-bg: #fde8e6;
   --shadow: 0 8px 28px rgba(15, 40, 30, 0.14);
-  /* 세 비서 색 — 똑띠 #22a559 / 단디 #2563eb / 야무 #d97706 */
-  --t-main: #22a559;
-  --t-soft: #e2f5ea;
-  --t-ink: #146c3c;
-  --t-sel: #15803d;
-  --d-main: #2563eb;
-  --d-soft: #e6edfe;
-  --d-ink: #1c48b3;
-  --d-sel: #2563eb;
-  --y-main: #d97706;
-  --y-soft: #fdf0db;
-  --y-ink: #9a5304;
-  --y-sel: #b45309;
+  /* 세 비서 상징색 (2026-12-19·12-21 확정) — 똑띠 녹색 #16A34A / 단디 레드 #E11D48 / 야무 블랙&화이트 #111827·#F8FAFC */
+  --t-main: #16A34A;
+  --t-soft: #DCFCE7;
+  --t-ink: #166534;
+  --t-sel: #15803D;
+  --d-main: #E11D48;
+  --d-soft: #FFE4E9;
+  --d-ink: #9F1239;
+  --d-sel: #E11D48;
+  --y-main: #111827;
+  --y-soft: #111827;
+  --y-ink: #F8FAFC;
+  --y-sel: #111827;
+  --y-on: #F8FAFC;
+  --y-dot: radial-gradient(circle at 50% 50%, #F8FAFC 0 30%, #111827 34% 100%);
+  /* 파일 종류 배지 — 비서 색과 분리 */
+  --html-soft: #0F5C45;
+  --html-ink: #F0FBF6;
+  --img-soft: #E3ECEA;
+  --img-ink: #2E4A41;
 }
 html[data-theme="dark"] {
   --bg: #0b1411;
@@ -55,22 +61,27 @@ html[data-theme="dark"] {
   --meta: #90a79d;
   --ok: #7fdd9f;
   --wait: #e8c56a;
-  --amber-bg: #33290f;
   --danger: #ff8078;
   --danger-bg: #40201e;
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
-  --t-main: #35c174;
-  --t-soft: #123020;
-  --t-ink: #8ce7b4;
-  --t-sel: #15803d;
-  --d-main: #5c8dff;
-  --d-soft: #16264a;
-  --d-ink: #a3beff;
-  --d-sel: #2563eb;
-  --y-main: #f2a43a;
-  --y-soft: #33240e;
-  --y-ink: #f7c983;
-  --y-sel: #b45309;
+  --t-main: #22C55E;
+  --t-soft: #0F3324;
+  --t-ink: #86EFAC;
+  --t-sel: #15803D;
+  --d-main: #F43F5E;
+  --d-soft: #3B1220;
+  --d-ink: #FDA4AF;
+  --d-sel: #E11D48;
+  --y-main: #F8FAFC;
+  --y-soft: #F8FAFC;
+  --y-ink: #111827;
+  --y-sel: #F8FAFC;
+  --y-on: #111827;
+  --y-dot: radial-gradient(circle at 50% 50%, #111827 0 34%, #F8FAFC 38% 100%);
+  --html-soft: #1B4D3E;
+  --html-ink: #9FE8CB;
+  --img-soft: #1F2E2B;
+  --img-ink: #A7C2B9;
 }
 
 * { box-sizing: border-box; }
@@ -84,8 +95,8 @@ html, body {
 }
 body {
   background:
-    radial-gradient(900px 420px at 88% -10%, rgba(34, 165, 89, 0.13), transparent 60%),
-    radial-gradient(700px 380px at -12% 112%, rgba(37, 99, 235, 0.08), transparent 60%),
+    radial-gradient(900px 420px at 88% -10%, rgba(34, 197, 94, 0.13), transparent 60%),
+    radial-gradient(700px 380px at -12% 112%, rgba(225, 29, 72, 0.06), transparent 60%),
     var(--bg);
   color: var(--text);
   font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, "Malgun Gothic", "맑은 고딕", "Noto Sans KR", sans-serif;
@@ -98,8 +109,8 @@ body {
 }
 html[data-theme="dark"] body {
   background:
-    radial-gradient(900px 420px at 88% -10%, rgba(34, 165, 89, 0.12), transparent 60%),
-    radial-gradient(700px 380px at -12% 112%, rgba(37, 99, 235, 0.10), transparent 60%),
+    radial-gradient(900px 420px at 88% -10%, rgba(34, 197, 94, 0.12), transparent 60%),
+    radial-gradient(700px 380px at -12% 112%, rgba(244, 63, 94, 0.09), transparent 60%),
     var(--bg);
 }
 button, input, textarea { font-family: inherit; color: inherit; }
@@ -365,7 +376,7 @@ svg { display: block; }
 .cd { width: 7px; height: 7px; border-radius: 50%; flex: none; }
 .cd-t { background: var(--t-main); }
 .cd-d { background: var(--d-main); }
-.cd-y { background: var(--y-main); }
+.cd-y { background: var(--y-dot); box-shadow: 0 0 0 0.5px color-mix(in srgb, var(--y-main) 55%, transparent); }
 
 .queue-list {
   flex: 1;
@@ -408,7 +419,7 @@ svg { display: block; }
 .badge.b-dandi { background: var(--d-soft); color: var(--d-ink); }
 .badge.b-dandi .bd { background: var(--d-main); }
 .badge.b-yamu { background: var(--y-soft); color: var(--y-ink); }
-.badge.b-yamu .bd { background: var(--y-main); }
+.badge.b-yamu .bd { background: var(--y-ink); }
 
 .card-link {
   margin-left: auto;
@@ -561,7 +572,7 @@ svg { display: block; }
 .to-dandi { background: var(--d-soft); color: var(--d-ink); }
 .to-dandi .bd { background: var(--d-main); }
 .to-yamu { background: var(--y-soft); color: var(--y-ink); }
-.to-yamu .bd { background: var(--y-main); }
+.to-yamu .bd { background: var(--y-ink); }
 .item-tag {
   display: inline-flex;
   align-items: center;
@@ -742,12 +753,12 @@ svg { display: block; }
 .rcpt .rd { width: 7px; height: 7px; border-radius: 50%; flex: none; }
 .rd-t { background: var(--t-main); }
 .rd-d { background: var(--d-main); }
-.rd-y { background: var(--y-main); }
+.rd-y { background: var(--y-dot); box-shadow: 0 0 0 0.5px color-mix(in srgb, var(--y-main) 55%, transparent); }
 .rcpt.on { color: #fff; }
-.rcpt.on .rd { background: #fff; }
+.rcpt.on .rd { background: currentColor; box-shadow: none; }
 .rcpt.on[data-to="똑띠"] { background: var(--t-sel); }
 .rcpt.on[data-to="단디"] { background: var(--d-sel); }
-.rcpt.on[data-to="야무"] { background: var(--y-sel); }
+.rcpt.on[data-to="야무"] { background: var(--y-sel); color: var(--y-on); }
 .item-chip {
   display: inline-flex;
   align-items: center;
@@ -1019,7 +1030,7 @@ html[data-theme="dark"] .toast { background: #e6f1ec; color: #12251e; }
 html[data-theme="dark"] .toast .toast-act { color: #0f5c3b; }
 
 /* ════════════════════════════════════════════════════════════════
-   靑林밀린업무방 v2.0 — 靑林컴퍼니 임시저장소 · 상세 보기 · 본문/미리보기/코멘트
+   靑林밀린업무방 v2.1 — 靑林컴퍼니 임시저장소 · 상세 보기 · 본문/미리보기/코멘트
    ════════════════════════════════════════════════════════════════ */
 .sub .co-name { color: var(--brand-deep); font-weight: 700; }
 .sub-sep { opacity: 0.5; }
@@ -1053,9 +1064,9 @@ html[data-theme="dark"] .toast .toast-act { color: #0f5c3b; }
 }
 .cbadge svg { width: 12px; height: 12px; flex: none; }
 .cbadge.b-body { background: var(--brand-soft); color: var(--brand-deep); }
-.cbadge.b-html { background: var(--d-soft); color: var(--d-ink); }
+.cbadge.b-html { background: var(--html-soft); color: var(--html-ink); }
 .cbadge.b-pdf { background: var(--danger-bg); color: var(--danger); }
-.cbadge.b-img { background: var(--y-soft); color: var(--y-ink); }
+.cbadge.b-img { background: var(--img-soft); color: var(--img-ink); }
 .cbadge.b-file { background: var(--surface-soft); color: var(--muted); border-color: var(--line); }
 .cbadge.b-cmt { background: var(--surface); color: var(--brand-deep); border-color: var(--line); }
 .card-hint {
@@ -1242,7 +1253,7 @@ html[data-theme="dark"] .toast .toast-act { color: #0f5c3b; }
   justify-content: center;
   letter-spacing: 0.02em;
 }
-.att-file-ico.b-html { background: var(--d-soft); color: var(--d-ink); }
+.att-file-ico.b-html { background: var(--html-soft); color: var(--html-ink); }
 .att-file-ico.b-file { background: var(--brand-soft); color: var(--brand-deep); }
 .att-file-meta { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .att-file-meta strong { font-size: 14px; overflow-wrap: anywhere; }
