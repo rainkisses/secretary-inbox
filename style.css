@@ -21,7 +21,7 @@
   --danger: #c4403a;
   --danger-bg: #fde8e6;
   --shadow: 0 8px 28px rgba(15, 40, 30, 0.14);
-  /* 세 비서 상징색 (2026-12-19·12-21 확정) — 똑띠 녹색 #16A34A / 단디 레드 #E11D48 / 야무 블랙&화이트 #111827·#F8FAFC */
+  /* 세 비서 상징색 — 똑띠 녹색 #16A34A / 단디 레드 #E11D48 / 야무 파랑 #2563EB (2026-12-25 주인님 '야무 파랑이 변신' 반영) */
   --t-main: #16A34A;
   --t-soft: #DCFCE7;
   --t-ink: #166534;
@@ -30,12 +30,12 @@
   --d-soft: #FFE4E9;
   --d-ink: #9F1239;
   --d-sel: #E11D48;
-  --y-main: #111827;
-  --y-soft: #111827;
-  --y-ink: #F8FAFC;
-  --y-sel: #111827;
-  --y-on: #F8FAFC;
-  --y-dot: radial-gradient(circle at 50% 50%, #F8FAFC 0 30%, #111827 34% 100%);
+  --y-main: #2563EB;
+  --y-soft: #DBEAFE;
+  --y-ink: #1E40AF;
+  --y-sel: #1D4ED8;
+  --y-on: #FFFFFF;
+  --y-dot: radial-gradient(circle at 50% 50%, #BFDBFE 0 30%, #2563EB 34% 100%);
   /* 파일 종류 배지 — 비서 색과 분리 */
   --html-soft: #0F5C45;
   --html-ink: #F0FBF6;
@@ -72,12 +72,12 @@ html[data-theme="dark"] {
   --d-soft: #3B1220;
   --d-ink: #FDA4AF;
   --d-sel: #E11D48;
-  --y-main: #F8FAFC;
-  --y-soft: #F8FAFC;
-  --y-ink: #111827;
-  --y-sel: #F8FAFC;
-  --y-on: #111827;
-  --y-dot: radial-gradient(circle at 50% 50%, #111827 0 34%, #F8FAFC 38% 100%);
+  --y-main: #3B82F6;
+  --y-soft: #0F2447;
+  --y-ink: #93C5FD;
+  --y-sel: #1D4ED8;
+  --y-on: #FFFFFF;
+  --y-dot: radial-gradient(circle at 50% 50%, #1E3A8A 0 34%, #93C5FD 38% 100%);
   --html-soft: #1B4D3E;
   --html-ink: #9FE8CB;
   --img-soft: #1F2E2B;
@@ -419,7 +419,7 @@ svg { display: block; }
 .badge.b-dandi { background: var(--d-soft); color: var(--d-ink); }
 .badge.b-dandi .bd { background: var(--d-main); }
 .badge.b-yamu { background: var(--y-soft); color: var(--y-ink); }
-.badge.b-yamu .bd { background: var(--y-ink); }
+.badge.b-yamu .bd { background: var(--y-main); }
 
 .card-link {
   margin-left: auto;
@@ -572,7 +572,7 @@ svg { display: block; }
 .to-dandi { background: var(--d-soft); color: var(--d-ink); }
 .to-dandi .bd { background: var(--d-main); }
 .to-yamu { background: var(--y-soft); color: var(--y-ink); }
-.to-yamu .bd { background: var(--y-ink); }
+.to-yamu .bd { background: var(--y-main); }
 .item-tag {
   display: inline-flex;
   align-items: center;
