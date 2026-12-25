@@ -35,7 +35,8 @@
   --y-ink: #1E40AF;
   --y-sel: #1D4ED8;
   --y-on: #FFFFFF;
-  --y-dot: radial-gradient(circle at 50% 50%, #BFDBFE 0 30%, #2563EB 34% 100%);
+  /* v2.3.5: 야무 점 아이콘 — 똑띠·단디와 동일한 꽉 찬 단색 원(라이트 #2563EB). 그라데이션·흰 속·고리 제거 */
+  --y-dot: #2563EB;
   /* 파일 종류 배지 — 비서 색과 분리 */
   --html-soft: #0F5C45;
   --html-ink: #F0FBF6;
@@ -77,7 +78,7 @@ html[data-theme="dark"] {
   --y-ink: #93C5FD;
   --y-sel: #1D4ED8;
   --y-on: #FFFFFF;
-  --y-dot: radial-gradient(circle at 50% 50%, #1E3A8A 0 34%, #93C5FD 38% 100%);
+  --y-dot: #3B82F6;
   --html-soft: #1B4D3E;
   --html-ink: #9FE8CB;
   --img-soft: #1F2E2B;
@@ -376,7 +377,7 @@ svg { display: block; }
 .cd { width: 7px; height: 7px; border-radius: 50%; flex: none; }
 .cd-t { background: var(--t-main); }
 .cd-d { background: var(--d-main); }
-.cd-y { background: var(--y-dot); box-shadow: 0 0 0 0.5px color-mix(in srgb, var(--y-main) 55%, transparent); }
+.cd-y { background: var(--y-dot); }
 
 .queue-list {
   flex: 1;
@@ -753,7 +754,7 @@ svg { display: block; }
 .rcpt .rd { width: 7px; height: 7px; border-radius: 50%; flex: none; }
 .rd-t { background: var(--t-main); }
 .rd-d { background: var(--d-main); }
-.rd-y { background: var(--y-dot); box-shadow: 0 0 0 0.5px color-mix(in srgb, var(--y-main) 55%, transparent); }
+.rd-y { background: var(--y-dot); }
 .rcpt.on { color: #fff; }
 .rcpt.on .rd { background: currentColor; box-shadow: none; }
 .rcpt.on[data-to="똑띠"] { background: var(--t-sel); }

@@ -1,5 +1,5 @@
-/* 靑林밀린업무방(secretary-inbox) 서비스 워커 v2.3.4
- * - 캐시 이름: secretary-inbox-v2.3.4 (이 앱 전용 — 이전 버전 캐시는 activate 때 정리)
+/* 靑林밀린업무방(secretary-inbox) 서비스 워커 v2.3.5
+ * - 캐시 이름: secretary-inbox-v2.3.5 (이 앱 전용 — 이전 버전 캐시는 activate 때 정리)
  * - 앱 셸(HTML·JS·CSS·아이콘)은 network-first + 타임아웃 → 실패·타임아웃·비정상 응답이면 캐시 폴백
  *   (느린 회선·백그라운드 복귀에서도 무한 대기·빈 화면 없음)
  * - activate 때 자기 캐시 prefix(secretary-inbox-*)만 정리 (다른 앱 캐시는 건드리지 않음)
@@ -7,8 +7,9 @@
  * - v2.3.2: 靑林밀린업무방 확정 아이콘 적용 (icons/icon.svg·icon-maskable.svg), 앱 자산 버전 ?v=2.3.2
  * - v2.3.3: 확정 아이콘 PNG 5종 교체 (icon-192·icon-512·icon-maskable-512·apple-touch-icon·favicon-32), manifest·index 에 PNG 아이콘 등록
  * - v2.3.4: 야무 상징색을 블랙&화이트에서 파랑(#2563EB · 다크 #3B82F6)으로 교체 — 칩·배지·받는 비서 점(아이콘)·선택 색, 앱 자산 버전 ?v=2.3.4
+ * - v2.3.5: 야무 점 아이콘(.cd-y·.rd-y·--y-dot)의 그라데이션 고리 링을 없애고 똑띠·단디와 동일한 꽉 찬 단색 원(#2563EB · 다크 #3B82F6)으로 통일, 앱 자산 버전 ?v=2.3.5
  */
-const VERSION = 'secretary-inbox-v2.3.4';
+const VERSION = 'secretary-inbox-v2.3.5';
 const PREFIX = 'secretary-inbox-';
 const BASE = '/secretary-inbox/';
 const NAV_TIMEOUT_MS = 3500;     // 화면(HTML) 네트워크 대기 최대 — 넘으면 캐시 셸로 즉시 폴백
@@ -19,16 +20,16 @@ let degradedUntil = 0;
 const ASSETS = [
   BASE,
   BASE + 'index.html',
-  BASE + 'style.css?v=2.3.4',
-  BASE + 'app.js?v=2.3.4',
-  BASE + 'manifest.webmanifest?v=2.3.4',
-  BASE + 'icons/icon.svg?v=2.3.4',
-  BASE + 'icons/icon-maskable.svg?v=2.3.4',
-  BASE + 'icons/icon-192.png?v=2.3.4',
-  BASE + 'icons/icon-512.png?v=2.3.4',
-  BASE + 'icons/icon-maskable-512.png?v=2.3.4',
-  BASE + 'icons/apple-touch-icon.png?v=2.3.4',
-  BASE + 'icons/favicon-32.png?v=2.3.4'
+  BASE + 'style.css?v=2.3.5',
+  BASE + 'app.js?v=2.3.5',
+  BASE + 'manifest.webmanifest?v=2.3.5',
+  BASE + 'icons/icon.svg?v=2.3.5',
+  BASE + 'icons/icon-maskable.svg?v=2.3.5',
+  BASE + 'icons/icon-192.png?v=2.3.5',
+  BASE + 'icons/icon-512.png?v=2.3.5',
+  BASE + 'icons/icon-maskable-512.png?v=2.3.5',
+  BASE + 'icons/apple-touch-icon.png?v=2.3.5',
+  BASE + 'icons/favicon-32.png?v=2.3.5'
 ];
 
 // 타임아웃이 걸린 fetch (AbortController). 넘기면 reject → 호출부에서 캐시로 폴백.
