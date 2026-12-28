@@ -1,4 +1,4 @@
-/* 靑林밀린업무방 v2.3.5 — 靑林컴퍼니 임시저장소.
+/* 靑林밀린업무방 v2.4.0 — 靑林컴퍼니 임시저장소.
  * 똑띠·단디·야무가 올린 확인 대기 항목(본문·HTML 미리보기·PDF·이미지·참고 링크)과
  * 항목 전용 코멘트·지시를 한곳에 모아 두는 종단간 암호화 확인함.
  * - 클라이언트에서 AES-GCM-256으로 암호화해 Supabase(bridge_messages / bridge-files)에 저장
@@ -18,6 +18,9 @@
  *   → 초안은 서버 전송이 실제로 성공(flushMessage 저장 완료)했을 때만 지운다.
  * - v2.3.4: 야무 상징색을 블랙&화이트에서 파랑(#2563EB · 다크 #3B82F6)으로 교체 (style.css)
  * - v2.3.5: 야무 점 아이콘(.cd-y·.rd-y·--y-dot)의 그라데이션 고리 링을 없애고 똑띠·단디와 같은 꽉 찬 단색 원으로 통일 (style.css)
+ * - v2.4.0: 항목 담당 변경(똑띠 ↔ 단디 ↔ 야무) — 카드·상세의 3분할 스위치로 담당 비서를 바꾸면
+ *   항목을 원래 큐에서 빼서 대상 비서의 큐 맨 앞으로 옮겨 두 큐를 새 rev로 올린다(필드·첨부 메타 유지).
+ *   "담당 변경: 단디 → 똑띠" 암호화 코멘트를 항목 스레드에 남겨 collect.py 가 수거하고, 토스트에 6초 되돌리기.
  * - 전용 키(secret, base64url 32바이트)는 최초 접속 URL의 #key= 프래그먼트로만 받아 localStorage에 저장
  * - 이 파일에는 secret을 절대 넣지 않는다.
  */
@@ -54,6 +57,7 @@
 
   const OWNERS = ['똑띠', '단디', '야무'];
   const OWNER_CLS = { '똑띠': 'ttokti', '단디': 'dandi', '야무': 'yamu' };
+  const CD_CLS = { '똑띠': 'cd-t', '단디': 'cd-d', '야무': 'cd-y' };
   const QUEUE_KEYS = { '똑띠': 'ttoktti', '단디': 'dandi', '야무': 'yamu' };
   const QUEUE_SUFFIX = ':queue:';
   const OWNER_ALIAS = {
@@ -757,6 +761,91 @@
     return item;
   }
 
+  /* ================= 담당 변경 (v2.4.0) ================= */
+  // 카드마다 붙는 담당 비서 3분할 스위치(똑띠 · 단디 · 야무)
+  function buildAssigneeSwitch(owner) {
+    const box = document.createElement('div');
+    box.className = 'seg assign-switch';
+    box.setAttribute('role', 'group');
+    box.setAttribute('aria-label', '담당 비서 변경');
+    OWNERS.forEach(function (o) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'seg-btn' + (o === owner ? ' on' : '');
+      b.dataset.act = 'assign';
+      b.dataset.owner = o;
+      b.setAttribute('aria-pressed', o === owner ? 'true' : 'false');
+      const dot = document.createElement('i');
+      dot.className = 'cd ' + CD_CLS[o];
+      b.appendChild(dot);
+      b.appendChild(document.createTextNode(o));
+      box.appendChild(b);
+    });
+    return box;
+  }
+  function roJosa(name) {
+    const s = String(name || '');
+    const c = s.charCodeAt(s.length - 1);
+    if (c < 0xAC00 || c > 0xD7A3) return '로';
+    return ((c - 0xAC00) % 28) ? '으로' : '로';
+  }
+  function applyDetailAsg(owner) {
+    const box = $('detailAsg');
+    if (!box) return;
+    box.querySelectorAll('button[data-owner]').forEach(function (b) {
+      const on = b.dataset.owner === owner;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  }
+  function pushReassignNote(from, to, item) {
+    if (!item) return;
+    // 기존 방(지시·코멘트 스트림)에 항목 코멘트로 암호화 저장 → collect.py 가 그대로 수거한다
+    sendTextMessage('담당 변경: ' + from + ' → ' + to, to, { itemId: item.id, itemTitle: item.title });
+  }
+  // 항목을 원래 큐에서 빼서 대상 비서 큐 맨 앞으로 옮긴다(모든 필드·첨부 메타 그대로).
+  function moveItemOwner(id, targetOwner) {
+    const to = queueOwnerOf(targetOwner);
+    const it = S.items.find(function (x) { return x.id === id; });
+    if (!it || !S.queues) return null;
+    const from = queueOwnerOf(it.owner);
+    if (from === to) return null;
+    const fromSt = S.queues[from], toSt = S.queues[to];
+    if (!fromSt || !toSt) return null;
+    const idx = fromSt.items.findIndex(function (x) { return x.id === id; });
+    if (idx < 0) return null;
+    const item = fromSt.items.splice(idx, 1)[0];
+    item.owner = to;
+    toSt.items.unshift(item);
+    // 올리는 동안 폴링이 옛 서버 상태로 덮지 않도록 두 큐 모두 로컬 변경 있음으로 표시
+    fromSt.dirty = true;
+    toSt.dirty = true;
+    // 첨부가 어느 큐에도 없는 순간이 없도록 대상 큐부터 새 rev로 올린다
+    queueChanged(to);
+    queueChanged(from);
+    if (S.detailId === id) {
+      $('detailBadge').className = 'badge b-' + OWNER_CLS[to];
+      $('detailOwner').textContent = to;
+      $('detailToBadge').className = 'badge b-' + OWNER_CLS[to];
+      $('detailToName').textContent = to;
+      applyDetailAsg(to);
+      S.detailSig = detailItemSig(item);
+    }
+    return { item: item, from: from, to: to };
+  }
+  function reassignItem(id, targetOwner) {
+    const res = moveItemOwner(id, targetOwner);
+    if (!res) return false;
+    pushReassignNote(res.from, res.to, res.item);
+    toast('담당자를 ' + res.to + roJosa(res.to) + ' 변경했습니다', 6000, '되돌리기', function () {
+      const back = moveItemOwner(id, res.from);
+      if (!back) { hideToast(); return; }
+      pushReassignNote(back.from, back.to, back.item);
+      toast('담당자를 ' + back.to + roJosa(back.to) + ' 되돌렸습니다', 2200);
+    });
+    return true;
+  }
+
   /* ================= 수거(ack) ================= */
   function latestAck() {
     let best = null;
@@ -1330,7 +1419,7 @@
     const wrap = document.createElement('div');
     wrap.className = 'q-empty';
     const img = document.createElement('img');
-    img.src = '/secretary-inbox/icons/icon-192.png?v=2.3.5';
+    img.src = '/secretary-inbox/icons/icon-192.png?v=2.4.0';
     img.alt = '';
     img.width = 64; img.height = 64;
     const t = document.createElement('p');
@@ -1381,12 +1470,7 @@
 
     const top = document.createElement('div');
     top.className = 'card-top';
-    const badge = document.createElement('span');
-    badge.className = 'badge b-' + OWNER_CLS[it.owner];
-    const bd = document.createElement('i'); bd.className = 'bd';
-    badge.appendChild(bd);
-    badge.appendChild(document.createTextNode(it.owner));
-    top.appendChild(badge);
+    top.appendChild(buildAssigneeSwitch(it.owner));
 
     if (it.link) {
       const a = document.createElement('a');
@@ -1486,7 +1570,7 @@
     wrap.className = 'empty';
     wrap.innerHTML =
       '<span class="brand-ico brand-ico-lg" aria-hidden="true">' +
-      '<img src="/secretary-inbox/icons/icon-192.png?v=2.3.5" alt="" width="96" height="96"/>' +
+      '<img src="/secretary-inbox/icons/icon-192.png?v=2.4.0" alt="" width="96" height="96"/>' +
       '</span>' +
       '<p class="e-title">비서단에게 남길 지시를<br>여기에 적어 두세요.</p>' +
       '<p class="e-sub">보내는 즉시 암호화되어 저장되고, 똑띠가 확인해 전달합니다.</p>';
@@ -1932,6 +2016,7 @@
     memo.hidden = !it.memo;
     $('detailToBadge').className = 'badge b-' + OWNER_CLS[it.owner];
     $('detailToName').textContent = it.owner;
+    applyDetailAsg(it.owner);
 
     const lk = $('detailLinks');
     lk.textContent = '';
@@ -2672,7 +2757,8 @@
       if (btn) {
         const card = btn.closest('.card');
         if (!card) return;
-        if (btn.dataset.act === 'instruct') startInstructionFromItem(card.dataset.id);
+        if (btn.dataset.act === 'assign') { if (btn.dataset.owner) reassignItem(card.dataset.id, btn.dataset.owner); }
+        else if (btn.dataset.act === 'instruct') startInstructionFromItem(card.dataset.id);
         else if (btn.dataset.act === 'done') completeItem(card.dataset.id);
         return;
       }
@@ -2778,6 +2864,11 @@
     $('btnDetailBack').addEventListener('click', closeDetail);
     $('btnDetailDone').addEventListener('click', function () {
       if (S.detailId) completeItem(S.detailId);
+    });
+    $('detailAsg').addEventListener('click', function (e) {
+      const b = e.target.closest('button[data-owner]');
+      if (!b || !S.detailId) return;
+      reassignItem(S.detailId, b.dataset.owner);
     });
     $('detailTabs').addEventListener('click', function (e) {
       const b = e.target.closest('.dtab');

@@ -958,6 +958,31 @@ svg { display: block; }
   white-space: nowrap;
 }
 .seg-btn.on { background: var(--surface); color: var(--brand-deep); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1); }
+
+/* ════════════════════════════════════════════════════════════════
+   v2.4.0 — 담당 비서 변경 스위치(카드·항목 상세)
+   ════════════════════════════════════════════════════════════════ */
+.seg.assign-switch { display: inline-flex; width: auto; padding: 2px; gap: 1px; border-radius: 999px; max-width: 100%; }
+.assign-switch .seg-btn {
+  flex: none;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  font-weight: 750;
+  border-radius: 999px;
+  line-height: 1;
+}
+.assign-switch .seg-btn.on { box-shadow: none; }
+.assign-switch .seg-btn.on[data-owner="똑띠"] { background: var(--t-soft); color: var(--t-ink); }
+.assign-switch .seg-btn.on[data-owner="단디"] { background: var(--d-soft); color: var(--d-ink); }
+.assign-switch .seg-btn.on[data-owner="야무"] { background: var(--y-soft); color: var(--y-ink); }
+.assign-switch .seg-btn:not(.on):hover { color: var(--text); }
+.assign-switch .seg-btn:active { transform: scale(0.96); }
+.assign-switch .seg-btn:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+.assign-switch-lg { padding: 3px; }
+.assign-switch-lg .seg-btn { height: 34px; padding: 0 14px; font-size: 12.5px; }
+.detail-asg-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 10px; }
+.detail-asg-label { flex: none; font-size: 12px; font-weight: 700; color: var(--muted); letter-spacing: 0.02em; }
 .set-note { padding-top: 12px; font-size: 12px; color: var(--muted); line-height: 1.6; }
 .set-note p { margin: 0 0 5px; }
 .set-note strong { color: var(--text); }
@@ -1003,6 +1028,7 @@ svg { display: block; }
   align-items: center;
   gap: 10px;
   max-width: min(92vw, 460px);
+  width: max-content;
   padding: 10px 16px;
   border-radius: 20px;
   background: #12251e;
