@@ -472,9 +472,81 @@ svg { display: block; }
   white-space: nowrap;
 }
 .cbtn.go { flex: 1.3; border: 0; background: var(--ink); color: var(--on-ink); }
+.cbtn.go.on { background: var(--brand-strong); color: #fff; }
 .cbtn.done { flex: 1; border: 1px solid var(--line); background: transparent; color: var(--muted); }
 .cbtn.done:hover { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 40%, var(--line)); }
 .cbtn:active { transform: scale(0.98); }
+
+/* v2.5.0: 인라인 지시 입력창이 열려 있는 동안에는 ‘+ 항목 추가’ 버튼이 입력창·보내기를 가리지 않게 숨긴다 */
+.queue-view.inline-open .fab { display: none; }
+
+/* ───────── v2.5.0: 카드 바로 아래 인라인 지시 입력창 ───────── */
+.inline-instr {
+  margin-top: 9px;
+  scroll-margin: 8px 0 14px;
+  padding: 10px 10px 9px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  cursor: auto;
+}
+.ii-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.ii-to { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; font-weight: 650; color: var(--muted); white-space: nowrap; }
+.ii-close {
+  flex: none;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.ii-close:active { transform: scale(0.97); }
+.inline-instr .attach-strip { padding: 0; }
+.inline-instr .composer-row { gap: 6px; min-width: 0; }
+.inline-instr .attach-btn { width: 38px; height: 38px; }
+.ii-input {
+  flex: 1;
+  min-width: 0;
+  resize: none;
+  border: 1px solid var(--line);
+  border-radius: 19px;
+  background: var(--surface);
+  padding: 9px 13px;
+  min-height: 40px;
+  max-height: 140px;
+  font-size: 15px;
+  line-height: 1.45;
+  outline: none;
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+.ii-input:focus { border-color: var(--brand); }
+.ii-input::placeholder { color: var(--muted); opacity: 0.85; }
+.inline-instr .send-btn { width: 40px; height: 40px; }
+.ii-status { margin: 0; display: flex; align-items: center; gap: 8px; min-height: 0; padding: 0 2px; font-size: 12px; font-weight: 650; line-height: 1.4; color: var(--muted); word-break: keep-all; }
+.ii-status.ok { color: var(--ok); }
+.ii-status.wait { color: var(--wait); }
+.ii-status.err { color: var(--danger); }
+.ii-retry {
+  flex: none;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
 
 .fab {
   position: absolute;

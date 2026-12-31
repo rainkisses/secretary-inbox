@@ -1,4 +1,4 @@
-/* 靑林밀린업무방 v2.4.0 — 靑林컴퍼니 임시저장소.
+/* 靑林밀린업무방 v2.5.0 — 靑林컴퍼니 임시저장소.
  * 똑띠·단디·야무가 올린 확인 대기 항목(본문·HTML 미리보기·PDF·이미지·참고 링크)과
  * 항목 전용 코멘트·지시를 한곳에 모아 두는 종단간 암호화 확인함.
  * - 클라이언트에서 AES-GCM-256으로 암호화해 Supabase(bridge_messages / bridge-files)에 저장
@@ -21,6 +21,9 @@
  * - v2.4.0: 항목 담당 변경(똑띠 ↔ 단디 ↔ 야무) — 카드·상세의 3분할 스위치로 담당 비서를 바꾸면
  *   항목을 원래 큐에서 빼서 대상 비서의 큐 맨 앞으로 옮겨 두 큐를 새 rev로 올린다(필드·첨부 메타 유지).
  *   "담당 변경: 단디 → 똑띠" 암호화 코멘트를 항목 스레드에 남겨 collect.py 가 수거하고, 토스트에 6초 되돌리기.
+ * - v2.5.0: 카드의 `지시·자료 남기기` 버튼이 지시 채팅 탭으로 넘어가지 않고, 그 카드 바로 아래에
+ *   인라인 입력창(텍스트·사진/파일·보내기·상태 피드백)을 펼친다. 보내는 페이로드(itemId·itemTitle·to·kind·text)와
+ *   collect.py 호환은 상세 코멘트와 100% 동일하다. 입력 중 폴링 재렌더에도 포커스·초안을 유지한다.
  * - 전용 키(secret, base64url 32바이트)는 최초 접속 URL의 #key= 프래그먼트로만 받아 localStorage에 저장
  * - 이 파일에는 secret을 절대 넣지 않는다.
  */
@@ -51,6 +54,7 @@
     detailPosSS: 'secretary_inbox_detail_pos_v1',   // v2.3: 항목별 상세 스크롤·탭 위치 (sessionStorage)
     draftChatLS: 'secretary_inbox_draft_chat_v1',   // v2.3.1: 지시 채팅 미전송 초안 (localStorage)
     draftItemLS: 'secretary_inbox_draft_item_v1:',  // v2.3.1: 항목 코멘트 미전송 초안 — 키 뒤에 itemId (localStorage)
+    draftInlineLS: 'secretary_inbox_draft_inline_v1:',  // v2.5.0: 카드 인라인 지시 미전송 초안 — 키 뒤에 itemId (localStorage)
     idbName: 'secretary-inbox-v1',
     idbStore: 'outbox'
   };
@@ -131,7 +135,11 @@
     htmlLoadedKey: '',
     preferDetailTab: null,
     detailScrollY: 0,
-    detailRestore: null
+    detailRestore: null,
+    // v2.5.0: 카드 바로 아래 펼쳐지는 인라인 지시 입력창 상태
+    inlineId: null,            // 인라인 입력창이 열린 항목 id (한 번에 하나)
+    inlinePending: [],         // 인라인 입력창에 붙인 파일 { tmpId, file, url }
+    inlineLast: {}             // 항목 id → 인라인에서 마지막으로 보낸 말풍선 localId (피드백 표시용)
   };
 
   /* ================= 유틸 ================= */
@@ -379,7 +387,7 @@
       filePath: m.filePath || null,
       fileSize: Number(m.fileSize) || 0,
       // v2.3.1: 이 말풍선이 어느 입력창의 초안에서 보내졌는지('chat' | 'item:<id>')와 보낸 원문
-      draftTarget: (m.draftTarget === 'chat' || /^item:.+/.test(String(m.draftTarget || ''))) ? m.draftTarget : '',
+      draftTarget: (m.draftTarget === 'chat' || /^(item|inline):.+/.test(String(m.draftTarget || ''))) ? m.draftTarget : '',
       draftRaw: typeof m.draftRaw === 'string' ? m.draftRaw : '',
       status: m.status || (m.id ? 'saved' : 'offline')
     };
@@ -433,6 +441,18 @@
       else localStorage.removeItem(CFG.draftItemLS + id);
     } catch (e) { /* ignore */ }
   }
+  // v2.5.0: 카드 인라인 지시 입력창 초안 (상세 코멘트 초안과 따로 둔다)
+  function draftGetInline(id) {
+    if (!id) return '';
+    try { return localStorage.getItem(CFG.draftInlineLS + id) || ''; } catch (e) { return ''; }
+  }
+  function draftSetInline(id, raw) {
+    if (!id) return;
+    try {
+      if (raw) localStorage.setItem(CFG.draftInlineLS + id, raw);
+      else localStorage.removeItem(CFG.draftInlineLS + id);
+    } catch (e) { /* ignore */ }
+  }
   function draftTargetOfMsg(m) { return (m && m.draftTarget) ? m.draftTarget : ''; }
   // 같은 대상에 같은 글이 아직 전송 대기(미저장 말풍선)로 남아 있으면 입력창에 다시 채우지 않는다.
   function draftPendingSame(target, raw) {
@@ -444,6 +464,7 @@
       if (draftTargetOfMsg(m)) return false;
       // v2.3.1 이전에 만들어진 대기 말풍선은 대상 표시가 없다 — itemId로 짐작한다.
       if (target === 'chat') return !m.itemId && m.text === text;
+      if (target.indexOf('inline:') === 0) return m.itemId === target.slice(7) && m.text === text;
       return target.indexOf('item:') === 0 && m.itemId === target.slice(5) && m.text === text;
     });
   }
@@ -459,6 +480,9 @@
     } else if (target.indexOf('item:') === 0) {
       const id = target.slice(5);
       if (draftGetItem(id) === rawSent) draftSetItem(id, '');
+    } else if (target.indexOf('inline:') === 0) {
+      const id = target.slice(7);
+      if (draftGetInline(id) === rawSent) draftSetInline(id, '');
     }
   }
   // 앱 전환·탭 숨김·페이지 이탈 때 현재 입력창 값을 한 번 더 확실히 저장한다.
@@ -475,6 +499,12 @@
       const target = 'item:' + S.detailId;
       if (di.value) draftSetItem(S.detailId, di.value);
       else if (!draftPendingSame(target, draftGetItem(S.detailId))) draftSetItem(S.detailId, '');
+    }
+    const ii = $('iiInput');
+    if (S.inlineId && ii) {
+      const itarget = 'inline:' + S.inlineId;
+      if (ii.value) draftSetInline(S.inlineId, ii.value);
+      else if (!draftPendingSame(itarget, draftGetInline(S.inlineId))) draftSetInline(S.inlineId, '');
     }
   }
   function restoreChatDraft() {
@@ -1150,6 +1180,7 @@
     scrollToBottom();
     updateConn();
     flushMessage(m);
+    return m;
   }
 
   async function sendFileMessage(file, text, to, ctx) {
@@ -1181,6 +1212,7 @@
     scrollToBottom();
     updateConn();
     flushMessage(m);
+    return m;
   }
 
   function send() {
@@ -1238,6 +1270,7 @@
       if (m.draftTarget && m.draftRaw) {
         if (m.draftTarget === 'chat' && draftGetChat() === m.draftRaw) draftSetChat('');
         else if (m.draftTarget.indexOf('item:') === 0 && draftGetItem(m.draftTarget.slice(5)) === m.draftRaw) draftSetItem(m.draftTarget.slice(5), '');
+        else if (m.draftTarget.indexOf('inline:') === 0 && draftGetInline(m.draftTarget.slice(7)) === m.draftRaw) draftSetInline(m.draftTarget.slice(7), '');
       }
     }
     const keys = ['local:' + m.localId];
@@ -1419,7 +1452,7 @@
     const wrap = document.createElement('div');
     wrap.className = 'q-empty';
     const img = document.createElement('img');
-    img.src = '/secretary-inbox/icons/icon-192.png?v=2.4.0';
+    img.src = '/secretary-inbox/icons/icon-192.png?v=2.5.0';
     img.alt = '';
     img.width = 64; img.height = 64;
     const t = document.createElement('p');
@@ -1525,8 +1558,9 @@
     acts.className = 'card-actions';
     const go = document.createElement('button');
     go.type = 'button';
-    go.className = 'cbtn go';
+    go.className = 'cbtn go' + (S.inlineId === it.id ? ' on' : '');
     go.dataset.act = 'instruct';
+    go.setAttribute('aria-expanded', S.inlineId === it.id ? 'true' : 'false');
     go.innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.6a8.4 8.4 0 0 1-12.3 7.4L3 20.6l1.7-5.4A8.4 8.4 0 1 1 21 11.6z"/></svg><span>지시·자료 남기기</span>';
     const done = document.createElement('button');
     done.type = 'button';
@@ -1535,7 +1569,272 @@
     done.innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg><span>완료 · 삭제</span>';
     acts.appendChild(go); acts.appendChild(done);
     card.appendChild(acts);
+    // v2.5.0: 이 카드에서 `지시·자료 남기기`를 누르면 카드 바로 아래로 인라인 입력창이 펼쳐진다
+    if (S.inlineId === it.id) card.appendChild(buildInlineInstr(it));
     return card;
+  }
+
+  /* ================= v2.5.0: 카드 바로 아래 인라인 지시 입력창 ================= */
+  // 카드의 `지시·자료 남기기`를 누르면 다른 탭(지시 채팅)으로 옮기지 않고,
+  // 그 카드 안(버튼 아래)에 입력창이 펼쳐져 그 자리에서 입력·전송·상태 피드백까지 끝난다.
+  // 보내는 페이로드(itemId·itemTitle·to·kind·text)는 상세 코멘트(detailSend)와 100% 동일하다.
+  const II_ATTACH_SVG = '<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.4 11.1l-8.8 8.8a5.6 5.6 0 0 1-7.9-7.9l9-9a3.8 3.8 0 0 1 5.4 5.4l-8.9 8.9a2 2 0 0 1-2.8-2.8l8.1-8.1"/></svg>';
+  const II_SEND_SVG = '<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19.2V5"/><path d="M6.2 10.8L12 5l5.8 5.8"/></svg>';
+
+  function inlineDraftTarget(id) { return 'inline:' + id; }
+
+  function clearInlinePending() {
+    S.inlinePending.forEach(function (pf) { if (pf.url) { try { URL.revokeObjectURL(pf.url); } catch (e) {} } });
+    S.inlinePending = [];
+  }
+  function resetInlineState() {
+    clearInlinePending();
+    S.inlineId = null;
+  }
+  function inlineStatusOf(id) {
+    const lid = S.inlineLast[id];
+    if (!lid) return null;
+    const m = S.messages.find(function (x) { return x.localId === lid; });
+    if (!m) return null;
+    if (m.status === 'sending') return { text: '보내는 중…', cls: 'sending' };
+    if (m.status === 'offline') return { text: '오프라인 · 연결되면 자동으로 보내요', cls: 'wait' };
+    if (m.status === 'failed') return { text: '보내지 못했어요', cls: 'err', retry: true };
+    if (isCollected(m, latestAck())) return { text: '✓ 수거됨', cls: 'ok' };
+    return { text: '✓ 보냈어요 · 수거 대기 중', cls: 'ok' };
+  }
+  function refreshInlineStatus() {
+    const el = $('iiStatus');
+    if (!el) return;
+    if (!S.inlineId) { el.hidden = true; el.textContent = ''; return; }
+    const info = inlineStatusOf(S.inlineId);
+    el.textContent = '';
+    if (!info) { el.hidden = true; return; }
+    el.hidden = false;
+    el.className = 'ii-status ' + info.cls;
+    const sp = document.createElement('span');
+    sp.textContent = info.text;
+    el.appendChild(sp);
+    if (info.retry) {
+      const r = document.createElement('button');
+      r.type = 'button'; r.className = 'ii-retry';
+      r.textContent = '다시 시도';
+      r.addEventListener('click', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        const lid = S.inlineLast[S.inlineId];
+        const m = lid && S.messages.find(function (x) { return x.localId === lid; });
+        if (m) flushMessage(m);
+      });
+      el.appendChild(r);
+    }
+  }
+  function updateInlineSend() {
+    const input = $('iiInput'), btn = $('iiSend');
+    if (!input || !btn) return;
+    const has = (cleanText(input.value).length > 0) || S.inlinePending.length > 0;
+    btn.disabled = !has;
+  }
+  function renderInlineAttachStrip() {
+    const strip = $('iiAttach');
+    if (!strip) return;
+    strip.textContent = '';
+    if (!S.inlinePending.length) { strip.hidden = true; return; }
+    strip.hidden = false;
+    S.inlinePending.forEach(function (pf) {
+      const box = document.createElement('div');
+      box.className = 'att';
+      if (pf.url) {
+        const img = document.createElement('img');
+        img.className = 'att-thumb'; img.src = pf.url; img.alt = '';
+        box.appendChild(img);
+      } else {
+        const ico = document.createElement('span');
+        ico.className = 'att-ico'; ico.textContent = '📎'; ico.setAttribute('aria-hidden', 'true');
+        box.appendChild(ico);
+      }
+      const nm = document.createElement('span');
+      nm.className = 'att-name'; nm.textContent = pf.file.name;
+      box.appendChild(nm);
+      const rm = document.createElement('button');
+      rm.type = 'button'; rm.className = 'att-rm'; rm.textContent = '✕';
+      rm.setAttribute('aria-label', pf.file.name + ' 첨부 취소');
+      rm.addEventListener('click', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        if (pf.url) { try { URL.revokeObjectURL(pf.url); } catch (e2) {} }
+        S.inlinePending = S.inlinePending.filter(function (x) { return x.tmpId !== pf.tmpId; });
+        renderInlineAttachStrip();
+        updateInlineSend();
+      });
+      box.appendChild(rm);
+      strip.appendChild(box);
+    });
+  }
+  function addInlineFiles(id, fileList) {
+    if (S.inlineId !== id) return;
+    const files = Array.from(fileList || []);
+    for (const f of files) {
+      if (f.size > CFG.maxFile) { toast('“' + f.name + '”은(는) 50MB를 넘어 첨부할 수 없어요.', 3000); continue; }
+      const isImage = /^image\//i.test(f.type || '');
+      S.inlinePending.push({ tmpId: uuid(), file: f, url: isImage ? URL.createObjectURL(f) : null });
+    }
+    renderInlineAttachStrip();
+    updateInlineSend();
+  }
+  function buildInlineInstr(it) {
+    const box = document.createElement('div');
+    box.className = 'inline-instr';
+    box.id = 'inlineInstr';
+    box.dataset.id = it.id;
+
+    const head = document.createElement('div');
+    head.className = 'ii-head';
+    const to = document.createElement('span');
+    to.className = 'ii-to';
+    const toLab = document.createElement('span'); toLab.textContent = '받는 곳';
+    const badge = document.createElement('span');
+    badge.className = 'badge b-' + OWNER_CLS[it.owner];
+    const bd = document.createElement('i'); bd.className = 'bd';
+    const bname = document.createElement('span'); bname.textContent = it.owner;
+    badge.appendChild(bd); badge.appendChild(bname);
+    to.appendChild(toLab); to.appendChild(badge);
+    const x = document.createElement('button');
+    x.type = 'button'; x.className = 'ii-close';
+    x.textContent = '닫기';
+    x.setAttribute('aria-label', '지시 입력창 닫기');
+    head.appendChild(to); head.appendChild(x);
+
+    const strip = document.createElement('div');
+    strip.className = 'attach-strip ii-attach';
+    strip.id = 'iiAttach';
+    strip.hidden = true;
+
+    const row = document.createElement('div');
+    row.className = 'composer-row';
+    const lab = document.createElement('label');
+    lab.className = 'attach-btn';
+    lab.setAttribute('for', 'iiFileInput');
+    lab.setAttribute('role', 'button');
+    lab.setAttribute('aria-label', '사진·파일 첨부');
+    lab.setAttribute('title', '사진·파일 첨부');
+    lab.innerHTML = II_ATTACH_SVG;
+    const fi = document.createElement('input');
+    fi.type = 'file'; fi.id = 'iiFileInput'; fi.multiple = true; fi.hidden = true;
+    const ta = document.createElement('textarea');
+    ta.id = 'iiInput'; ta.className = 'ii-input'; ta.rows = 1;
+    ta.placeholder = '이 업무에 지시·자료 남기기…';
+    ta.setAttribute('aria-label', '이 업무에 남길 지시');
+    ta.setAttribute('enterkeyhint', 'enter');
+    ta.setAttribute('autocomplete', 'off');
+    ta.setAttribute('autocapitalize', 'off');
+    ta.setAttribute('spellcheck', 'false');
+    const raw = draftGetInline(it.id);
+    ta.value = (raw && !draftPendingSame(inlineDraftTarget(it.id), raw)) ? raw : '';
+    const sb = document.createElement('button');
+    sb.type = 'button'; sb.className = 'send-btn ii-send'; sb.id = 'iiSend';
+    sb.disabled = true;
+    sb.setAttribute('aria-label', '지시 보내기');
+    sb.innerHTML = II_SEND_SVG;
+    row.appendChild(lab); row.appendChild(fi); row.appendChild(ta); row.appendChild(sb);
+
+    const st = document.createElement('p');
+    st.className = 'ii-status'; st.id = 'iiStatus'; st.hidden = true;
+    st.setAttribute('role', 'status'); st.setAttribute('aria-live', 'polite');
+
+    box.appendChild(head); box.appendChild(strip); box.appendChild(row); box.appendChild(st);
+
+    ta.addEventListener('input', function () {
+      detailAutosize(ta);
+      updateInlineSend();
+      if (ta.value) draftSetInline(it.id, ta.value);
+      else if (!draftPendingSame(inlineDraftTarget(it.id), draftGetInline(it.id))) draftSetInline(it.id, '');
+    });
+    ta.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        if (S.enter === 'send') { e.preventDefault(); inlineSend(it.id); }
+      }
+    });
+    ta.addEventListener('paste', function (e) {
+      const items = e.clipboardData && e.clipboardData.items;
+      if (!items) return;
+      const files = [];
+      for (const cit of items) {
+        if (cit.kind === 'file') {
+          const f = cit.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length) { e.preventDefault(); addInlineFiles(it.id, files); }
+    });
+    sb.addEventListener('click', function (e) { e.preventDefault(); inlineSend(it.id); });
+    fi.addEventListener('change', function (e) { addInlineFiles(it.id, e.target.files); e.target.value = ''; });
+    x.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); closeInlineInstruction(); });
+
+    detailAutosize(ta);
+    updateInlineSend();
+    return box;
+  }
+  function openInlineInstruction(id) {
+    const it = S.items.find(function (x) { return x.id === id; });
+    if (!it) return;
+    clearInlinePending();
+    S.inlineId = id;
+    renderQueue();
+    const inp = $('iiInput');
+    if (inp) {
+      detailAutosize(inp);
+      try { inp.focus({ preventScroll: true }); } catch (e) { try { inp.focus(); } catch (e2) {} }
+      try { const n = inp.value.length; inp.setSelectionRange(n, n); } catch (e) {}
+    }
+    const box = $('inlineInstr');
+    if (box && box.scrollIntoView) {
+      requestAnimationFrame(function () { try { box.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) {} });
+    }
+  }
+  function closeInlineInstruction() {
+    if (!S.inlineId) return;
+    const inp = $('iiInput');
+    if (inp) {
+      const tgt = inlineDraftTarget(S.inlineId);
+      if (inp.value) draftSetInline(S.inlineId, inp.value);
+      else if (!draftPendingSame(tgt, draftGetInline(S.inlineId))) draftSetInline(S.inlineId, '');
+    }
+    resetInlineState();
+    renderQueue();
+  }
+  function toggleInlineInstruction(id) {
+    if (S.inlineId === id) { closeInlineInstruction(); return; }
+    openInlineInstruction(id);
+  }
+  function inlineSend(id) {
+    if (!S.cryptoKey || S.inlineId !== id) return;
+    const it = S.items.find(function (x) { return x.id === id; });
+    if (!it) return;
+    const input = $('iiInput');
+    if (!input) return;
+    const rawText = input.value;
+    const text = cleanText(rawText);
+    const files = S.inlinePending.slice();
+    if (!text && !files.length) return;
+    input.value = '';
+    detailAutosize(input);
+    const to = OWNERS.indexOf(it.owner) >= 0 ? it.owner : '똑띠';
+    const ctx = { itemId: it.id, itemTitle: it.title, draftTarget: inlineDraftTarget(it.id), draftRaw: rawText };
+    // v2.3.1 방식 그대로: 초안은 flushMessage 저장 성공 때만 정리(draftSettleSent)
+    if (files.length) {
+      clearInlinePending();
+      renderInlineAttachStrip();
+      files.forEach(function (pf, i) {
+        const p = sendFileMessage(pf.file, i === 0 ? text : '', to, ctx);
+        if (p && p.then) p.then(function (m) { if (m && S.inlineId === id) { S.inlineLast[id] = m.localId; refreshInlineStatus(); } });
+      });
+    } else {
+      const m = sendTextMessage(text, to, ctx);
+      if (m) S.inlineLast[id] = m.localId;
+    }
+    updateInlineSend();
+    refreshInlineStatus();
+    // 상태 줄(‘보내는 중… → ✓ 보냈어요’)이 생기면 그 줄까지 보이게 살짝 맞춰 준다
+    const box = $('inlineInstr');
+    if (box && box.scrollIntoView) requestAnimationFrame(function () { try { box.scrollIntoView({ block: 'nearest' }); } catch (e) {} });
   }
 
   function renderQueue() {
@@ -1543,6 +1842,14 @@
     if (!list) return;
     const prevTop = list.scrollTop;              // v2.3: 목록을 다시 그려도 스크롤 위치 보존
     const items = S.filter === 'all' ? S.items : S.items.filter(function (x) { return x.owner === S.filter; });
+    if (S.inlineId && !items.some(function (x) { return x.id === S.inlineId; })) resetInlineState();
+    const qv = $('queueView');
+    if (qv) qv.classList.toggle('inline-open', !!S.inlineId);   // 인라인 열린 동안 FAB 숨김
+    // v2.5.0: 인라인 입력창에 포커스가 있으면 다시 그린 뒤에도 그대로 이어서 입력할 수 있게 선택 범위를 기억
+    const ae = document.activeElement;
+    const focusInline = !!(ae && ae.id === 'iiInput' && S.inlineId);
+    let selS = null, selE = null;
+    if (focusInline) { try { selS = ae.selectionStart; selE = ae.selectionEnd; } catch (e) {} }
     list.textContent = '';
     if (!items.length) { list.appendChild(buildQueueEmpty()); list.scrollTop = prevTop; return; }
     items.forEach(function (it) { list.appendChild(buildCard(it)); });
@@ -1551,6 +1858,20 @@
     foot.textContent = '靑林컴퍼니 · 임시저장소 · AES-GCM-256 종단간 암호화';
     list.appendChild(foot);
     list.scrollTop = prevTop;
+    if (focusInline && S.inlineId) {
+      const inp = $('iiInput');
+      if (inp) {
+        try { inp.focus({ preventScroll: true }); } catch (e) { try { inp.focus(); } catch (e2) {} }
+        if (selS != null) { try { inp.setSelectionRange(selS, selE); } catch (e) {} }
+      }
+    }
+    if (S.inlineId) {
+      const ii = $('iiInput');
+      if (ii) detailAutosize(ii);
+      updateInlineSend();
+      if (S.inlinePending.length) renderInlineAttachStrip();
+    }
+    refreshInlineStatus();
   }
 
   /* ================= 그리기 — 지시 채팅 ================= */
@@ -1570,7 +1891,7 @@
     wrap.className = 'empty';
     wrap.innerHTML =
       '<span class="brand-ico brand-ico-lg" aria-hidden="true">' +
-      '<img src="/secretary-inbox/icons/icon-192.png?v=2.4.0" alt="" width="96" height="96"/>' +
+      '<img src="/secretary-inbox/icons/icon-192.png?v=2.5.0" alt="" width="96" height="96"/>' +
       '</span>' +
       '<p class="e-title">비서단에게 남길 지시를<br>여기에 적어 두세요.</p>' +
       '<p class="e-sub">보내는 즉시 암호화되어 저장되고, 똑띠가 확인해 전달합니다.</p>';
@@ -1688,6 +2009,7 @@
     if (!msgs.length) {
       inner.appendChild(buildEmpty());
       if (S.detailId) syncDetailThread();
+      refreshInlineStatus();
       return;
     }
     let lastDay = '';
@@ -1715,6 +2037,7 @@
       }
     });
     if (S.detailId) syncDetailThread();
+    refreshInlineStatus();   // v2.5.0: 인라인 지시 상태(보내는 중 → ✓ 보냈어요) 갱신
   }
 
   function renderCtxBar() {
@@ -2438,17 +2761,6 @@
     else { renderQueue(); }
   }
 
-  function startInstructionFromItem(id) {
-    const it = S.items.find(function (x) { return x.id === id; });
-    if (!it) return;
-    S.itemCtx = { id: it.id, title: it.title };
-    S.to = it.owner;
-    try { localStorage.setItem(CFG.toLS, S.to); } catch (e) {}
-    renderCtxBar();
-    setTab('chat');
-    setTimeout(function () { try { $('input').focus(); } catch (e) {} }, 70);
-  }
-
   /* ================= 컴포저 ================= */
   function autosize(el) {
     el.style.height = 'auto';
@@ -2758,17 +3070,19 @@
         const card = btn.closest('.card');
         if (!card) return;
         if (btn.dataset.act === 'assign') { if (btn.dataset.owner) reassignItem(card.dataset.id, btn.dataset.owner); }
-        else if (btn.dataset.act === 'instruct') startInstructionFromItem(card.dataset.id);
+        // v2.5.0: 지시 채팅 탭으로 옮기지 않고 그 카드 바로 아래에 인라인 입력창을 펼친다
+        else if (btn.dataset.act === 'instruct') toggleInlineInstruction(card.dataset.id);
         else if (btn.dataset.act === 'done') completeItem(card.dataset.id);
         return;
       }
+      if (e.target.closest('.inline-instr')) return;   // 인라인 입력창 안 클릭은 상세 열기로 번지지 않게
       if (e.target.closest('a')) return;
       const card = e.target.closest('.card');
       if (card) openDetail(card.dataset.id);
     });
     $('queueList').addEventListener('keydown', function (e) {
       if (e.key !== 'Enter' && e.key !== ' ') return;
-      if (e.target.closest('button, a')) return;
+      if (e.target.closest('button, a, textarea, input, label, .inline-instr')) return;
       const card = e.target.closest('.card');
       if (!card) return;
       e.preventDefault();
@@ -3018,7 +3332,7 @@
       if (document.hidden || !S.loaded) return false;
       const dv = $('detailView');
       if (dv && !dv.hidden) return false;
-      if (S.pendingFiles.length || S.detailPending.length || S.itemCtx) return false;
+      if (S.pendingFiles.length || S.detailPending.length || S.inlinePending.length || S.itemCtx || S.inlineId) return false;
       const ae = document.activeElement;
       if (ae && /^(INPUT|TEXTAREA)$/.test(ae.tagName)) return false;
       const openModal = Array.prototype.some.call(document.querySelectorAll('.modal'), function (m) { return !m.hidden; });
