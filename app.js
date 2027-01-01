@@ -1,4 +1,4 @@
-/* 靑林밀린업무방 v2.5.0 — 靑林컴퍼니 임시저장소.
+/* 靑林밀린업무방 v2.5.1 — 靑林컴퍼니 임시저장소.
  * 똑띠·단디·야무가 올린 확인 대기 항목(본문·HTML 미리보기·PDF·이미지·참고 링크)과
  * 항목 전용 코멘트·지시를 한곳에 모아 두는 종단간 암호화 확인함.
  * - 클라이언트에서 AES-GCM-256으로 암호화해 Supabase(bridge_messages / bridge-files)에 저장
@@ -24,6 +24,9 @@
  * - v2.5.0: 카드의 `지시·자료 남기기` 버튼이 지시 채팅 탭으로 넘어가지 않고, 그 카드 바로 아래에
  *   인라인 입력창(텍스트·사진/파일·보내기·상태 피드백)을 펼친다. 보내는 페이로드(itemId·itemTitle·to·kind·text)와
  *   collect.py 호환은 상세 코멘트와 100% 동일하다. 입력 중 폴링 재렌더에도 포커스·초안을 유지한다.
+ * - v2.5.1: 안드로이드·브라우저 뒤로가기(popstate) 지원 — 상세·인라인 지시·이미지 크게 보기·모달을
+ *   한 겹 열 때마다 history.pushState 로 쌓고, 뒤로가기와 화면의 닫기 버튼(← 목록·닫기·배경·Esc)이
+ *   모두 같은 겹 스택(S.navStack)으로 닫힌다. 바닥(목록·채팅)에서만 기본 뒤로가기(앱 종료)에 맡긴다.
  * - 전용 키(secret, base64url 32바이트)는 최초 접속 URL의 #key= 프래그먼트로만 받아 localStorage에 저장
  * - 이 파일에는 secret을 절대 넣지 않는다.
  */
@@ -139,7 +142,10 @@
     // v2.5.0: 카드 바로 아래 펼쳐지는 인라인 지시 입력창 상태
     inlineId: null,            // 인라인 입력창이 열린 항목 id (한 번에 하나)
     inlinePending: [],         // 인라인 입력창에 붙인 파일 { tmpId, file, url }
-    inlineLast: {}             // 항목 id → 인라인에서 마지막으로 보낸 말풍선 localId (피드백 표시용)
+    inlineLast: {},            // 항목 id → 인라인에서 마지막으로 보낸 말풍선 localId (피드백 표시용)
+    // v2.5.1: 뒤로가기 지원 — 화면 겹침 스택(history 깊이와 1:1)
+    // 토큰: 'detail' | 'inline' | 'lightbox' | 'modal:<요소 id>'
+    navStack: []
   };
 
   /* ================= 유틸 ================= */
@@ -205,6 +211,84 @@
     clearTimeout(S.toastTimer);
     S.toastTimer = setTimeout(function () { el.hidden = true; S.toastAction = null; }, ms || 2200);
   }
+
+  /* ================= v2.5.1: 뒤로가기(history) 상태 머신 =================
+   * 화면 겹침(상세 → 이미지 크게 보기/모달, 목록 → 인라인 지시 → 상세 등)을 한 겹 열 때마다
+   * S.navStack 에 토큰을 쌓고 history.pushState({ __inboxNav, depth, layer }) 로 한 칸 민다.
+   * - 뒤로가기(popstate): 이벤트 상태의 depth 만큼 위에서부터 겹침을 닫는다(앱 종료 방지).
+   * - 화면의 닫기 버튼(← 목록·닫기·배경 클릭·Esc·완료 등): navClose(token) — 스택을 줄이고
+   *   history.go(-diff) 로 쌓인 칸을 함께 치워 뒤로가기 기록이 남거나 두 번 닫히지 않게 한다.
+   * - 바닥(스택 0 = 목록·지시 채팅)에서는 기본 뒤로가기 동작에 맡긴다. */
+  function navDepth() {
+    try {
+      const st = history.state;
+      if (st && st.__inboxNav && typeof st.depth === 'number') return st.depth;
+    } catch (e) {}
+    return 0;
+  }
+  function navInit() {
+    S.navStack = [];
+    try { history.replaceState({ __inboxNav: true, depth: 0 }, ''); } catch (e) {}
+  }
+  function navPush(token) {
+    if (!token) return;
+    if (S.navStack[S.navStack.length - 1] === token) return;
+    S.navStack.push(token);
+    try { history.pushState({ __inboxNav: true, depth: S.navStack.length, layer: token }, ''); } catch (e) {}
+  }
+  function navApplyClose(token) {
+    if (!token) return;
+    if (token === 'detail') { closeDetailUI(); return; }
+    if (token === 'inline') { closeInlineUI(); return; }
+    if (token === 'lightbox') { hideLightboxUI(); return; }
+    if (token.indexOf('modal:') === 0) {
+      const id = token.slice(6);
+      hideModalUI(id);
+      if (id === 'confirmModal') S.confirmTarget = null;
+    }
+  }
+  function navClose(token) {
+    if (!token) return;
+    const i = S.navStack.lastIndexOf(token);
+    if (i < 0) { navApplyClose(token); return; }
+    while (S.navStack.length > i) navApplyClose(S.navStack.pop());
+    const diff = navDepth() - S.navStack.length;
+    if (diff > 0) { try { history.go(-diff); } catch (e) {} }
+  }
+  function navOnPop(e) {
+    let d = 0;
+    try {
+      const st = e && e.state;
+      if (st && st.__inboxNav && typeof st.depth === 'number') d = st.depth;
+    } catch (err) {}
+    if (d < S.navStack.length) {
+      while (S.navStack.length > d) navApplyClose(S.navStack.pop());
+    } else if (d > S.navStack.length) {
+      // 앞으로가기는 겹침을 되살리지 않는다 — 지금 깊이로 기록만 맞춰 뒤로가기가 꼬이지 않게
+      try { history.replaceState({ __inboxNav: true, depth: S.navStack.length }, ''); } catch (err) {}
+    }
+  }
+  function hideModalUI(id) { const m = $(id); if (m) m.hidden = true; }
+  function openModalUI(id) {
+    const m = $(id);
+    if (!m || !m.hidden) return;
+    m.hidden = false;
+    navPush('modal:' + id);
+  }
+  function closeModalUI(id) { navClose('modal:' + id); }
+  function showLightbox(url, name, alt) {
+    S.lightbox = { url: url, name: name };
+    $('lbImg').src = url;
+    $('lbImg').alt = alt || '';
+    $('lightbox').hidden = false;
+    navPush('lightbox');
+  }
+  function hideLightboxUI() {
+    const lb = $('lightbox');
+    if (lb) lb.hidden = true;
+    S.lightbox = null;
+  }
+  function closeLightbox() { navClose('lightbox'); }
 
   /* ================= base64 / 암호화 ================= */
   function b64urlToBytes(s) {
@@ -1248,7 +1332,7 @@
     $('confirmMsg').textContent = (m.kind !== 'text')
       ? '이 말풍선과 저장된 첨부 파일을 삭제할까요? 되돌릴 수 없어요.'
       : '이 말풍선을 삭제할까요? 되돌릴 수 없어요.';
-    $('confirmModal').hidden = false;
+    openModalUI('confirmModal');
   }
   async function deleteMessage(m) {
     if (m.id) {
@@ -1309,7 +1393,7 @@
   }
   function showCopyModal(text) {
     $('copyArea').value = text;
-    $('copyModal').hidden = false;
+    openModalUI('copyModal');
     setTimeout(function () { try { $('copyArea').focus(); $('copyArea').select(); } catch (e) {} }, 60);
   }
   function buildAllText() {
@@ -1392,9 +1476,7 @@
     try {
       const url = await getImageUrl(m);
       if (!url) { toast('사진을 열 수 없어요.', 2000); return; }
-      S.lightbox = { url: url, name: m.name || '사진.jpg' };
-      $('lbImg').src = url;
-      $('lightbox').hidden = false;
+      showLightbox(url, m.name || '사진.jpg', '');
     } catch (e) { toast('사진을 열 수 없어요.', 2000); }
   }
   async function downloadMsg(m, btn) {
@@ -1778,6 +1860,7 @@
     clearInlinePending();
     S.inlineId = id;
     renderQueue();
+    navPush('inline');   // v2.5.1: 뒤로가기로 닫기(이미 다른 카드 인라인이 열려 있으면 그 층을 그대로 쓴다)
     const inp = $('iiInput');
     if (inp) {
       detailAutosize(inp);
@@ -1789,7 +1872,7 @@
       requestAnimationFrame(function () { try { box.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) {} });
     }
   }
-  function closeInlineInstruction() {
+  function closeInlineUI() {
     if (!S.inlineId) return;
     const inp = $('iiInput');
     if (inp) {
@@ -1800,6 +1883,7 @@
     resetInlineState();
     renderQueue();
   }
+  function closeInlineInstruction() { navClose('inline'); }
   function toggleInlineInstruction(id) {
     if (S.inlineId === id) { closeInlineInstruction(); return; }
     openInlineInstruction(id);
@@ -1842,7 +1926,7 @@
     if (!list) return;
     const prevTop = list.scrollTop;              // v2.3: 목록을 다시 그려도 스크롤 위치 보존
     const items = S.filter === 'all' ? S.items : S.items.filter(function (x) { return x.owner === S.filter; });
-    if (S.inlineId && !items.some(function (x) { return x.id === S.inlineId; })) resetInlineState();
+    if (S.inlineId && !items.some(function (x) { return x.id === S.inlineId; })) navClose('inline');   // v2.5.1: 항목이 사라지면 인라인 층·history 도 함께 정리
     const qv = $('queueView');
     if (qv) qv.classList.toggle('inline-open', !!S.inlineId);   // 인라인 열린 동안 FAB 숨김
     // v2.5.0: 인라인 입력창에 포커스가 있으면 다시 그린 뒤에도 그대로 이어서 입력할 수 있게 선택 범위를 기억
@@ -2291,6 +2375,7 @@
     S.detailScrollY = pos ? pos.scrollTop : 0;
     S.detailRestore = { y: S.detailScrollY };
     $('detailView').hidden = false;
+    navPush('detail');   // v2.5.1: 뒤로가기 → 목록으로 복귀(앱 종료 방지)
     fillDetail(it, false);
     syncDetailThread(true);
     // v2.3.1: 이 항목에 저장해 둔 미전송 초안 복원(초안이 없으면 빈 값으로). 높이도 내용에 맞게 조정
@@ -2305,7 +2390,7 @@
     if (sc) sc.scrollTop = S.detailScrollY;
     restoreDetailScrollSoon();
   }
-  function closeDetail() {
+  function closeDetailUI() {
     if (S.detailId) {
       const sc = $('detailScroll');
       saveDetailPos(S.detailId, S.detailTab, (S.detailScrollY != null ? S.detailScrollY : (sc ? sc.scrollTop : 0)));
@@ -2319,6 +2404,7 @@
     S.detailTabsList = [];
     renderQueue();   // 코멘트 배지 등 목록 카드를 최신 상태로
   }
+  function closeDetail() { navClose('detail'); }   // v2.5.1: ← 목록·완료·pull 정리 모두 같은 경로
   function syncDetailAfterPull() {
     if (!S.detailId) return;
     const it = detailItem();
@@ -2512,10 +2598,7 @@
   async function openAttLightbox(att) {
     try {
       const c = await getAttBlob(att);
-      S.lightbox = { url: c.url, name: att.name || 'photo.jpg' };
-      $('lbImg').src = c.url;
-      $('lbImg').alt = att.name || '';
-      $('lightbox').hidden = false;
+      showLightbox(c.url, att.name || 'photo.jpg', att.name || '');
     } catch (e) { toast('사진을 열 수 없어요.', 2000); }
   }
   function renderFileList(it) {
@@ -2831,7 +2914,7 @@
     $('addLinkInput').value = '';
     S.addOwner = (S.filter !== 'all') ? S.filter : '똑띠';
     applyAddOwner();
-    $('addModal').hidden = false;
+    openModalUI('addModal');
     setTimeout(function () { try { $('addTitleInput').focus(); } catch (e) {} }, 80);
   }
   function saveAdd() {
@@ -2844,7 +2927,7 @@
     if (linkRaw && !/^https?:\/\//i.test(linkRaw)) { err.textContent = '링크는 http:// 또는 https://로 시작해야 해요.'; err.hidden = false; return; }
     const item = addItem(S.addOwner, title, memo, linkRaw);
     if (!item) { err.textContent = '제목을 입력해 주세요.'; err.hidden = false; return; }
-    $('addModal').hidden = true;
+    closeModalUI('addModal');
     if (S.filter !== 'all' && S.filter !== item.owner) S.filter = 'all';
     renderQueue();
     updateCounts();
@@ -2956,6 +3039,7 @@
   async function enterApp() {
     window.__appBooted = true;
     if (window.__hideFatal) window.__hideFatal();
+    navInit();   // v2.5.1: 뒤로가기 스택 기준점(현재 history 칸을 depth 0 으로)
     $('gate').hidden = true;
     $('appbar').hidden = false;
     $('tabs').hidden = false;
@@ -3124,7 +3208,7 @@
       }
     });
 
-    $('btnSettings').addEventListener('click', function () { $('settingsModal').hidden = false; });
+    $('btnSettings').addEventListener('click', function () { openModalUI('settingsModal'); });
     $('btnCopyAll').addEventListener('click', copyAll);
 
     document.querySelectorAll('#segTheme .seg-btn').forEach(function (b) {
@@ -3143,16 +3227,16 @@
     });
 
     document.querySelectorAll('.modal').forEach(function (modal) {
-      modal.addEventListener('click', function (e) { if (e.target === modal) modal.hidden = true; });
+      modal.addEventListener('click', function (e) { if (e.target === modal) closeModalUI(modal.id); });
       modal.querySelectorAll('[data-close]').forEach(function (b) {
-        b.addEventListener('click', function () { modal.hidden = true; });
+        b.addEventListener('click', function () { closeModalUI(modal.id); });
       });
     });
 
-    $('btnConfirmNo').addEventListener('click', function () { $('confirmModal').hidden = true; S.confirmTarget = null; });
+    $('btnConfirmNo').addEventListener('click', function () { S.confirmTarget = null; closeModalUI('confirmModal'); });
     $('btnConfirmYes').addEventListener('click', function () {
-      $('confirmModal').hidden = true;
       const m = S.confirmTarget; S.confirmTarget = null;
+      closeModalUI('confirmModal');
       if (m) deleteMessage(m);
     });
 
@@ -3161,8 +3245,8 @@
       try { document.execCommand('copy'); toast('복사했어요', 1400); } catch (e) {}
     });
 
-    $('btnLbClose').addEventListener('click', function () { $('lightbox').hidden = true; S.lightbox = null; });
-    $('lightbox').addEventListener('click', function (e) { if (e.target === $('lightbox')) { $('lightbox').hidden = true; S.lightbox = null; } });
+    $('btnLbClose').addEventListener('click', closeLightbox);
+    $('lightbox').addEventListener('click', function (e) { if (e.target === $('lightbox')) closeLightbox(); });
     $('btnLbDownload').addEventListener('click', function () {
       if (!S.lightbox) return;
       const a = document.createElement('a');
@@ -3295,13 +3379,14 @@
     // v2.3.1: 페이지를 떠나기 직전(새로고침·탭 닫기·앱 재실행) 현재 입력값을 확실히 저장
     window.addEventListener('pagehide', function () { captureDrafts(); });
     window.addEventListener('beforeunload', function () { captureDrafts(); });
+    // v2.5.1: Esc 는 지금 가장 위에 열린 겹침 하나만 닫는다(뒤로가기와 같은 nav 스택)
     window.addEventListener('keydown', function (e) {
       if (e.key !== 'Escape') return;
-      if (!$('lightbox').hidden) { $('lightbox').hidden = true; S.lightbox = null; return; }
-      const openModal = Array.prototype.some.call(document.querySelectorAll('.modal'), function (m) { return !m.hidden; });
-      document.querySelectorAll('.modal').forEach(function (m) { m.hidden = true; });
-      if (!openModal && !$('detailView').hidden) { closeDetail(); return; }
+      const top = S.navStack[S.navStack.length - 1];
+      if (top) navClose(top);
     });
+    // v2.5.1: 브라우저·안드로이드 뒤로가기 → 가장 위 겹침을 닫는다
+    window.addEventListener('popstate', navOnPop);
   }
 
   /* ================= 시작 ================= */
@@ -3330,6 +3415,7 @@
   window.__inboxCanAutoReload = function () {
     try {
       if (document.hidden || !S.loaded) return false;
+      if (S.navStack.length) return false;   // v2.5.1: 뒤로가기로 열린 겹침이 하나라도 있으면 새로고침하지 않는다
       const dv = $('detailView');
       if (dv && !dv.hidden) return false;
       if (S.pendingFiles.length || S.detailPending.length || S.inlinePending.length || S.itemCtx || S.inlineId) return false;

@@ -1,4 +1,4 @@
-# 靑林밀린업무방 (secretary-inbox) v2.5.0
+# 靑林밀린업무방 (secretary-inbox) v2.5.1
 
 **靑林컴퍼니 임시저장소** — 똑띠·단디·야무가 올린 **확인 대기 항목**과 그 항목의 **본문·HTML 미리보기·PDF·이미지·참고 링크**, 그리고 거기에 바로 남기는 **항목 전용 코멘트**를 한곳에 모아 두는 종단간 암호화 PWA입니다.
 
@@ -71,10 +71,17 @@
 | `style.css` | 테마·스타일 (한글 `word-break: keep-all`, 상세·마크다운·갤러리·스레드) |
 | `app.js` | 암호화·저장·큐 동기화·상세 보기·마크다운 렌더·스레드·UI 로직 |
 | `manifest.webmanifest` | PWA 매니페스트 (`靑林밀린업무방`, `/secretary-inbox/` 절대경로) |
-| `sw.js` | 서비스 워커 (`secretary-inbox-v2.5.0`, network-first `no-store` + 타임아웃(HTML 3.5초·자산 4초) → 실패·지연·비정상 응답이면 캐시 폴백, `secretary-inbox-*` 캐시만 정리) |
+| `sw.js` | 서비스 워커 (`secretary-inbox-v2.5.1`, network-first `no-store` + 타임아웃(HTML 3.5초·자산 4초) → 실패·지연·비정상 응답이면 캐시 폴백, `secretary-inbox-*` 캐시만 정리) |
 | `icons/` | 앱 아이콘 (`icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png`, `favicon-32.png`, `icon.svg`, `icon-maskable.svg`) — v2.3.3: 주인님 확정 靑林 아이콘 PNG 5종 |
 
 수거·큐 동기화 스크립트(`collect.py`, v2.2)와 비밀 설정은 워크스페이스에만 두고 저장소에 올리지 않습니다(`.gitignore`). `collect.py push-queue --owner ttoktti|dandi|yamu`는 그 비서의 큐 방에만 `body_md`·`links`·`attachments`(로컬 파일을 AES-GCM-256으로 암호화해 `bridge-files`의 그 비서 큐 폴더에 업로드)를 실어 새 `rev` 행을 올리고, 그 비서 큐 방의 이전 큐 행만 정리합니다. 큐에서 빠진 항목의 첨부는 어느 방의 어떤 행도 더 이상 참조하지 않을 때만 정리합니다. 단디·야무가 직접 쓸 수 있는 최소 독립 업로드 가이드는 워크스페이스 `work/secretary-inbox-v22/agent-upload-guide.md`에 있습니다(저장소에 올리지 않음).
+
+## v2.5.1 — 뒤로가기(안드로이드·브라우저) 지원
+
+- **한 겹씩 `history.pushState`** — 항목 상세 보기(`detail`), 카드 인라인 지시 입력창(`inline`), 이미지 크게 보기(`lightbox`), 모달(`modal:settingsModal`·`addModal`·`confirmModal`·`copyModal`)을 열 때마다 겹침 스택(`S.navStack`)에 한 칸 쌓고 history 를 한 칸 밀어 둡니다. 안드로이드 뒤로가기·브라우저 뒤로가기(`popstate`)로 그 겹침만 닫힙니다 — 상세에서 뒤로가기를 눌러도 앱이 종료되지 않고 목록으로 돌아옵니다.
+- **겹침 순서대로 닫힘** — 목록 → 상세 → 이미지 크게 보기 → 뒤로가기 = 이미지만 닫고 상세 유지, 한 번 더 뒤로가기 = 상세 닫고 목록. 상세 → 코멘트 삭제 확인 모달 → 뒤로가기 = 모달만 닫고 상세 유지. 목록 → 인라인 지시 → 뒤로가기 = 인라인만 닫힘(입력하던 초안은 `localStorage`에 자동 저장·복원).
+- **UI 닫기 버튼과 같은 상태 머신** — 상단 `← 목록`·`닫기`·`✕`·배경 클릭·`Esc`·`완료 · 삭제`·전송 성공 후 닫기 모두 `navClose(token)` 하나를 거쳐 스택을 줄이고 `history.go(-n)`으로 밀어 둔 칸을 함께 치웁니다. 뒤로가기를 두 번 눌러야 닫히거나 기록이 남는 일이 없습니다. 바닥(목록·지시 채팅)에서는 기본 뒤로가기 동작에 맡깁니다.
+- 버전 표기·SW 캐시(`secretary-inbox-v2.5.1`)·자산 쿼리(`?v=2.5.1`)를 일괄 갱신했습니다. 기존 암호화·큐·코멘트·첨부 구조는 그대로입니다.
 
 ## v2.5.0 — 카드 인라인 지시 입력창
 
