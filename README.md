@@ -1,4 +1,4 @@
-# 靑林밀린업무방 (secretary-inbox) v2.5.1
+# 靑林밀린업무방 (secretary-inbox) v2.5.2
 
 **靑林컴퍼니 임시저장소** — 똑띠·단디·야무가 올린 **확인 대기 항목**과 그 항목의 **본문·HTML 미리보기·PDF·이미지·참고 링크**, 그리고 거기에 바로 남기는 **항목 전용 코멘트**를 한곳에 모아 두는 종단간 암호화 PWA입니다.
 
@@ -47,7 +47,8 @@
 
 ```json
 {
-  "id": "it-…", "owner": "똑띠|단디|야무", "title": "…", "memo": "…",
+  "id": "it-…", "owner": "똑띠|단디|야무", "owners": ["똑띠", "단디"], "state": "unread|recheck|hold",
+  "title": "…", "memo": "…",
   "link": "https://…", "linkLabel": "…", "addedAt": 0,
   "body_md": "본문 마크다운",
   "links": [{ "url": "https://…", "label": "이름" }],
@@ -61,6 +62,7 @@
 
 - 첨부 파일은 `bridge-files/<큐 방 room_hash>/att-….enc` 에 `iv(12바이트) ‖ AES-GCM 암호문` 으로 올라가고, 큐 JSON에는 위치·IV·크기만 둡니다. 앱은 그 자리에서 복호화해 미리보기·다운로드에 씁니다. (v2.1에서 올린 기존 첨부는 기존 방 폴더 경로를 그대로 가리킵니다 — 앱·수거 스크립트 모두 기존 방 폴더와 큐 방 폴더를 함께 허용합니다.)
 - `body_md`는 200,000자, 첨부는 항목당 20개·`preview_type`은 `html`/`pdf`/`image`/`file`로 제한됩니다.
+- v2.5.2: `owners`(담당 복수 지정 배열, 없으면 `[owner]`, 주 담당 `owner` 는 항상 포함) · `state`(확인 상태 `unread`/`recheck`/`hold`, 별칭 `reviewState`, 없으면 추론)를 항목에 둘 수 있습니다. 복수 담당 지시 말풍선은 `to`(주 담당)와 `tos`(담당 전체 배열)를 함께 가집니다.
 - **한 큐는 한 비서 전용** — `collect.py push-queue --owner ttoktti|dandi|yamu`(기본 `ttoktti`)는 다른 비서의 `owner`가 적힌 항목을 거부합니다. `queue --owner …`로 한 큐, `queue --all`로 세 큐를 병합해 읽습니다.
 
 ## 파일
@@ -71,10 +73,18 @@
 | `style.css` | 테마·스타일 (한글 `word-break: keep-all`, 상세·마크다운·갤러리·스레드) |
 | `app.js` | 암호화·저장·큐 동기화·상세 보기·마크다운 렌더·스레드·UI 로직 |
 | `manifest.webmanifest` | PWA 매니페스트 (`靑林밀린업무방`, `/secretary-inbox/` 절대경로) |
-| `sw.js` | 서비스 워커 (`secretary-inbox-v2.5.1`, network-first `no-store` + 타임아웃(HTML 3.5초·자산 4초) → 실패·지연·비정상 응답이면 캐시 폴백, `secretary-inbox-*` 캐시만 정리) |
+| `sw.js` | 서비스 워커 (`secretary-inbox-v2.5.2`, network-first `no-store` + 타임아웃(HTML 3.5초·자산 4초) → 실패·지연·비정상 응답이면 캐시 폴백, `secretary-inbox-*` 캐시만 정리) |
 | `icons/` | 앱 아이콘 (`icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png`, `favicon-32.png`, `icon.svg`, `icon-maskable.svg`) — v2.3.3: 주인님 확정 靑林 아이콘 PNG 5종 |
 
 수거·큐 동기화 스크립트(`collect.py`, v2.2)와 비밀 설정은 워크스페이스에만 두고 저장소에 올리지 않습니다(`.gitignore`). `collect.py push-queue --owner ttoktti|dandi|yamu`는 그 비서의 큐 방에만 `body_md`·`links`·`attachments`(로컬 파일을 AES-GCM-256으로 암호화해 `bridge-files`의 그 비서 큐 폴더에 업로드)를 실어 새 `rev` 행을 올리고, 그 비서 큐 방의 이전 큐 행만 정리합니다. 큐에서 빠진 항목의 첨부는 어느 방의 어떤 행도 더 이상 참조하지 않을 때만 정리합니다. 단디·야무가 직접 쓸 수 있는 최소 독립 업로드 가이드는 워크스페이스 `work/secretary-inbox-v22/agent-upload-guide.md`에 있습니다(저장소에 올리지 않음).
+
+## v2.5.2 — 뒤로가기 자가치유 · HTML 미리보기 탭 유지 · 확인 상태(state) · 담당 복수 지정(owners)
+
+- **HTML 미리보기 탭이 본문으로 튕기던 버그 수정** — 20초 폴링으로 큐가 새로 들어올 때 첨부 id(`att:att-xxxx`)가 바뀌면(collect.py 가 큐를 다시 올릴 때마다 첨부를 새 id 로 재업로드) 보던 `att:<id>` 탭이 목록에 없어져 첫 탭(`본문`)으로 떨어졌습니다. 이제 첨부 id 가 바뀌어도 **같은 파일(이름·미리보기 형식)의 새 탭으로 이어서 보고**, 미리보기 내용이 같으면 iframe 을 다시 만들지 않습니다(읽던 스크롤·내용 그대로).
+- **뒤로가기 무반응의 원인 제거** — ① HTML 미리보기 iframe 의 `srcdoc` 을 같은 요소에서 다시 쓰거나 지우면 브라우저의 공동 세션 히스토리에 iframe 칸이 쌓여, 뒤로가기가 iframe 안에서 먼저 먹혀 앱 화면이 그대로였습니다. 이제 미리보기는 **새 iframe 요소로 갈아 끼워** 히스토리 칸을 만들지 않습니다. ② history 칸마다 `seq`(겹침 깊이)를 항상 다시 확정(`replaceState`)하고, 뒤로가기(`popstate`) 때 깊이가 어긋나도 화면에 열린 겹을 반드시 한 겹 닫습니다. ③ 겹침 없는 바닥에서 같은 앱 칸이 겹쳐 있으면(상세 열린 채 새로고침 등) 한 번 더 `history.back()` 으로 건너뛰어 실제 이전 페이지로 넘어갑니다. ④ UI 닫기(`← 목록`·`닫기`·`Esc`)는 화면을 즉시 닫고 기록만 정리합니다.
+- **확인 상태 배지·필터 (`state` 필드)** — 큐 항목에 `state`(별칭 `reviewState`) `unread`(🆕 미확인) · `recheck`(🔄 지시 반영 · 재확인) · `hold`(⏸ 보류)를 지원합니다. 값이 없으면 제목 `[보류]` → `hold`, 코멘트 있음 → `recheck`, 그 외 `unread` 로 추론합니다. 카드·상세에 작은 상태 배지를 붙이고, 목록 위에 한 줄 필터 칩 **`전체 | 미확인 | 재확인 | 보류`**(건수 포함)를 추가했습니다. 기본은 `전체`이고 어떤 카드도 임의로 숨기지 않습니다.
+- **담당 복수 지정 (`owners` 배열)** — 항목에 `owners`(예: `["똑띠","단디"]`)를 지원하고, 없으면 기존 `owner` 로 `[owner]` 정규화합니다. 카드·상세의 담당 스위치는 **다중 토글 칩**(똑띠 / 단디 / 야무, 최소 1명)으로 바뀌었고, 선택된 담당은 상징색 점 배지로 나란히 표시됩니다. 공동 담당 카드는 주 소유자(`owner`)의 큐에 두고 다른 담당의 탭 필터에도 보이며, 주 담당이 바뀌면 그 비서의 큐로 옮깁니다(다른 큐는 건드리지 않음). 복수 담당 항목에 남기는 지시·코멘트는 `to`(주 담당) + `tos`(담당 전체 배열)로 저장해 `collect.py` 가 담당별로 안전하게 읽습니다.
+- 버전 표기·SW 캐시(`secretary-inbox-v2.5.2`)·자산 쿼리(`?v=2.5.2`)를 일괄 갱신했습니다. 기존 암호화·큐·코멘트·첨부 구조는 그대로입니다.
 
 ## v2.5.1 — 뒤로가기(안드로이드·브라우저) 지원
 

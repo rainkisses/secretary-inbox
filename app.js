@@ -1,4 +1,4 @@
-/* 靑林밀린업무방 v2.5.1 — 靑林컴퍼니 임시저장소.
+/* 靑林밀린업무방 v2.5.2 — 靑林컴퍼니 임시저장소.
  * 똑띠·단디·야무가 올린 확인 대기 항목(본문·HTML 미리보기·PDF·이미지·참고 링크)과
  * 항목 전용 코멘트·지시를 한곳에 모아 두는 종단간 암호화 확인함.
  * - 클라이언트에서 AES-GCM-256으로 암호화해 Supabase(bridge_messages / bridge-files)에 저장
@@ -27,6 +27,14 @@
  * - v2.5.1: 안드로이드·브라우저 뒤로가기(popstate) 지원 — 상세·인라인 지시·이미지 크게 보기·모달을
  *   한 겹 열 때마다 history.pushState 로 쌓고, 뒤로가기와 화면의 닫기 버튼(← 목록·닫기·배경·Esc)이
  *   모두 같은 겹 스택(S.navStack)으로 닫힌다. 바닥(목록·채팅)에서만 기본 뒤로가기(앱 종료)에 맡긴다.
+ * - v2.5.2: ① 뒤로가기 자가치유 — history 칸마다 seq 를 스택 길이로 확정(replaceState)하고, popstate 때
+ *   깊이가 어긋나면 화면에 열린 겹을 반드시 한 겹 닫는다. 새로고침으로 같은 앱 칸이 겹쳐 뒤로가기가
+ *   먹지 않던 문제는 한 번 더 history.back() 으로 건너뛴다. UI 닫기(←·닫기·Esc)는 즉시 닫고 기록만 정리.
+ *   ② HTML 미리보기 탭 유지 — 큐 재업로드로 첨부 id 가 바뀌어도 보던 미리보기(같은 이름·형식)를 이어 보고,
+ *   미리보기 내용이 같으면 iframe srcdoc 을 다시 넣지 않는다(폴링에 본문 탭으로 튕기지 않음).
+ *   ③ 항목 확인 상태(state: unread|recheck|hold) 배지 + 목록 상태 필터 칩(전체|미확인|재확인|보류).
+ *   ④ 담당 복수 지정(owners 배열) — 똑띠·단디·야무 토글 칩(최소 1명), 공동 담당 카드는 주 소유자 큐에
+ *   두고 owner 를 바꾸면 그 비서 큐로 옮긴다. 지시·코멘트는 to(주 담당) + tos(전체 담당)로 보낸다.
  * - 전용 키(secret, base64url 32바이트)는 최초 접속 URL의 #key= 프래그먼트로만 받아 localStorage에 저장
  * - 이 파일에는 secret을 절대 넣지 않는다.
  */
@@ -89,6 +97,7 @@
     acks: [],
     items: [],
     filter: 'all',
+    stateFilter: 'all',        // v2.5.2: 확인 상태 필터 'all' | 'unread' | 'recheck' | 'hold' (기본 전체)
     tab: 'queue',
     to: '똑띠',
     itemCtx: null,
@@ -145,7 +154,9 @@
     inlineLast: {},            // 항목 id → 인라인에서 마지막으로 보낸 말풍선 localId (피드백 표시용)
     // v2.5.1: 뒤로가기 지원 — 화면 겹침 스택(history 깊이와 1:1)
     // 토큰: 'detail' | 'inline' | 'lightbox' | 'modal:<요소 id>'
-    navStack: []
+    navStack: [],
+    navSelfGo: 0,              // v2.5.2: 앱이 직접 부른 history.go/back 의 popstate 를 구분하는 카운터
+    navBounce: 0               // v2.5.2: 겹친 같은 앱 칸을 건너뛰는 연속 history.back 횟수(최대 4)
   };
 
   /* ================= 유틸 ================= */
@@ -190,6 +201,94 @@
     return OWNER_ALIAS[key] || OWNER_ALIAS[raw] || '똑띠';
   }
 
+  /* ================= v2.5.2: 확인 상태(state) · 복수 담당(owners) ================= */
+  // 항목의 확인 상태: state (없으면 reviewState 도 읽는다) — unread | recheck | hold. 없으면 제목·코멘트로 추론.
+  const RSTATES = ['unread', 'recheck', 'hold'];
+  const RSTATE_META = {
+    unread:  { label: '미확인', cls: 'rs-unread', icon: '🆕' },
+    recheck: { label: '지시 반영 · 재확인', cls: 'rs-recheck', icon: '🔄' },
+    hold:    { label: '보류', cls: 'rs-hold', icon: '⏸' }
+  };
+  function normReviewState(v) {
+    const s = String(v == null ? '' : v).trim().toLowerCase().replace(/[\s_\-]+/g, '');
+    if (!s) return '';
+    if (s === 'unread' || s === 'new' || s === 'todo' || s === '미확인' || s === '대기') return 'unread';
+    if (s === 'recheck' || s === 'review' || s === 'done' || s === '재확인' || s === '지시반영' || s === '반영') return 'recheck';
+    if (s === 'hold' || s === 'paused' || s === '보류') return 'hold';
+    return '';
+  }
+  // 명시 state 가 있으면 그것을, 없으면 [보류] 제목 → hold, 코멘트 있음 → recheck, 그 외 unread
+  function reviewStateOf(it) {
+    if (!it) return 'unread';
+    if (it.state && RSTATE_META[it.state]) return it.state;
+    if (/^\s*\[보류\]/.test(it.title || '')) return 'hold';
+    if (typeof commentsOf === 'function' && commentsOf(it.id).length > 0) return 'recheck';
+    return 'unread';
+  }
+  function makeStateBadge(it, extraCls) {
+    const st = reviewStateOf(it);
+    const meta = RSTATE_META[st] || RSTATE_META.unread;
+    const el = document.createElement('span');
+    el.className = (extraCls || 'sbadge') + ' ' + meta.cls;
+    el.dataset.state = st;
+    const ic = document.createElement('span'); ic.className = 'sb-ico'; ic.setAttribute('aria-hidden', 'true'); ic.textContent = meta.icon;
+    const tx = document.createElement('span'); tx.className = 'sb-tx'; tx.textContent = meta.label;
+    el.appendChild(ic); el.appendChild(tx);
+    return el;
+  }
+  function setDetailStateBadge(it) {
+    const el = $('detailState');
+    if (!el) return;
+    const fresh = makeStateBadge(it, 'sbadge');
+    el.className = fresh.className;
+    el.dataset.state = fresh.dataset.state;
+    el.textContent = '';
+    while (fresh.firstChild) el.appendChild(fresh.firstChild);
+  }
+  // owners 배열 + 주 담당(owner) 정규화 — 주 담당은 항상 포함, 똑띠→단디→야무 순서로 중복 제거
+  function cleanOwners(rawOwners, primary) {
+    const p = queueOwnerOf(primary);
+    let src = [];
+    if (Array.isArray(rawOwners)) src = rawOwners;
+    else if (typeof rawOwners === 'string') src = rawOwners.split(/[,\u00b7\/]/);
+    const have = {};
+    src.forEach(function (x) {
+      const s = String(x == null ? '' : x).trim();
+      if (!s) return;
+      const o = OWNERS.indexOf(s) >= 0 ? s : (OWNER_ALIAS[s.toLowerCase()] || OWNER_ALIAS[s] || '');
+      if (o) have[o] = true;
+    });
+    have[p] = true;
+    return OWNERS.filter(function (o) { return have[o]; });
+  }
+  function ownersOf(it) {
+    if (!it) return [];
+    return cleanOwners(it.owners, it.owner);
+  }
+  function ownersLabel(owners) { return (owners && owners.length ? owners : ['똑띠']).join(' · '); }
+  function ownerMatches(it, filter) {
+    if (!filter || filter === 'all') return true;
+    return ownersOf(it).indexOf(filter) >= 0;
+  }
+  // v2.5.2: 지시·코멘트의 받는 곳 — to(주 담당) + tos(복수 담당 전체, 2명 이상일 때만)
+  function normTos(v) {
+    if (typeof v === 'string') v = v.split(/[,\u00b7\/]/);
+    if (!Array.isArray(v)) return [];
+    const out = [];
+    v.forEach(function (x) {
+      const s = String(x == null ? '' : x).trim();
+      if (!s) return;
+      const o = OWNERS.indexOf(s) >= 0 ? s : (OWNER_ALIAS[s.toLowerCase()] || OWNER_ALIAS[s] || '');
+      if (o && out.indexOf(o) < 0) out.push(o);
+    });
+    return out.length > 1 ? out : [];
+  }
+  function recipientOf(it) {
+    const to = queueOwnerOf(it && it.owner);
+    const tos = ownersOf(it);
+    return { to: to, tos: tos.length > 1 ? tos : [] };
+  }
+
   function hideToast() {
     const el = $('toast');
     if (el) el.hidden = true;
@@ -212,29 +311,47 @@
     S.toastTimer = setTimeout(function () { el.hidden = true; S.toastAction = null; }, ms || 2200);
   }
 
-  /* ================= v2.5.1: 뒤로가기(history) 상태 머신 =================
+  /* ================= v2.5.1/v2.5.2: 뒤로가기(history) 상태 머신 =================
    * 화면 겹침(상세 → 이미지 크게 보기/모달, 목록 → 인라인 지시 → 상세 등)을 한 겹 열 때마다
-   * S.navStack 에 토큰을 쌓고 history.pushState({ __inboxNav, depth, layer }) 로 한 칸 민다.
-   * - 뒤로가기(popstate): 이벤트 상태의 depth 만큼 위에서부터 겹침을 닫는다(앱 종료 방지).
-   * - 화면의 닫기 버튼(← 목록·닫기·배경 클릭·Esc·완료 등): navClose(token) — 스택을 줄이고
-   *   history.go(-diff) 로 쌓인 칸을 함께 치워 뒤로가기 기록이 남거나 두 번 닫히지 않게 한다.
-   * - 바닥(스택 0 = 목록·지시 채팅)에서는 기본 뒤로가기 동작에 맡긴다. */
+   * S.navStack 에 토큰을 쌓고 history.pushState({ __inboxNav, seq, layer }) 로 한 칸 민다.
+   * v2.5.2 자가치유 원칙:
+   *  ① 모든 history 칸의 seq 는 "그 칸에 있을 때의 겹침 깊이(= S.navStack.length)" 로 항상 맞춘다.
+   *     (pushState 전·닫기 직후·popstate 처리 직후마다 replaceState 로 현재 칸의 seq 를 다시 확정)
+   *  ② 뒤로가기(popstate) 때 seq 가 스택보다 크거나 알 수 없어도, 화면에 열린 겹이 있으면
+   *     반드시 한 겹을 닫는다 → "뒤로가기 눌러도 아무 일 없음"이 생기지 않는다.
+   *  ③ UI 닫기(← 목록·닫기·배경·Esc·완료): 화면은 먼저 즉시 닫고, 이 칸은 replaceState 로 정리한 뒤
+   *     history.go(-n) 으로 쌓인 칸을 치운다(앱이 부른 go 는 navSelfGo 로 표시해 popstate 와 구분).
+   *  ④ 겹침 없는 바닥에서 popstate 가 왔는데 화면이 그대로면(상세 열린 채 새로고침 등으로 같은 앱 칸이
+   *     겹친 경우) 한 번 더 history.back() 으로 건너뛰어 실제 이전 페이지로 넘어간다. */
+  function navState(seq, layer) {
+    const o = { __inboxNav: true, seq: seq };
+    if (layer) o.layer = layer;
+    return o;
+  }
   function navDepth() {
     try {
       const st = history.state;
-      if (st && st.__inboxNav && typeof st.depth === 'number') return st.depth;
+      if (st && st.__inboxNav && typeof st.seq === 'number') return st.seq;
     } catch (e) {}
     return 0;
   }
+  function navSyncEntry() {
+    // 지금 서 있는 history 칸의 seq 를 스택 길이로 확정(어긋남 자가치유)
+    try { history.replaceState(navState(S.navStack.length), ''); } catch (e) {}
+  }
   function navInit() {
     S.navStack = [];
-    try { history.replaceState({ __inboxNav: true, depth: 0 }, ''); } catch (e) {}
+    S.navSelfGo = 0;
+    S.navBounce = 0;
+    navSyncEntry();
   }
   function navPush(token) {
     if (!token) return;
-    if (S.navStack[S.navStack.length - 1] === token) return;
+    if (S.navStack[S.navStack.length - 1] === token) { navSyncEntry(); return; }
+    navSyncEntry();   // 떠나기 전에 현재 칸을 지금 깊이로 확정
     S.navStack.push(token);
-    try { history.pushState({ __inboxNav: true, depth: S.navStack.length, layer: token }, ''); } catch (e) {}
+    S.navBounce = 0;
+    try { history.pushState(navState(S.navStack.length, token), ''); } catch (e) {}
   }
   function navApplyClose(token) {
     if (!token) return;
@@ -247,26 +364,69 @@
       if (id === 'confirmModal') S.confirmTarget = null;
     }
   }
+  function navTopVisibleToken() {
+    const lb = $('lightbox');
+    if (lb && !lb.hidden) return 'lightbox';
+    const ms = document.querySelectorAll('.modal');
+    for (let i = 0; i < ms.length; i++) { if (!ms[i].hidden) return 'modal:' + ms[i].id; }
+    const dv = $('detailView');
+    if (dv && !dv.hidden) return 'detail';
+    if (S.inlineId) return 'inline';
+    return '';
+  }
   function navClose(token) {
     if (!token) return;
+    S.navBounce = 0;
     const i = S.navStack.lastIndexOf(token);
-    if (i < 0) { navApplyClose(token); return; }
-    while (S.navStack.length > i) navApplyClose(S.navStack.pop());
-    const diff = navDepth() - S.navStack.length;
-    if (diff > 0) { try { history.go(-diff); } catch (e) {} }
+    if (i < 0) { navApplyClose(token); navSyncEntry(); return; }
+    while (S.navStack.length > i) navApplyClose(S.navStack.pop());   // 화면은 먼저 즉시 닫는다
+    const cur = navDepth();
+    const want = S.navStack.length;
+    if (cur !== want) { try { history.replaceState(navState(want), ''); } catch (e) {} }
+    if (cur > want) {
+      S.navSelfGo++;
+      try { history.go(-(cur - want)); } catch (e) { S.navSelfGo = Math.max(0, S.navSelfGo - 1); }
+    }
   }
   function navOnPop(e) {
-    let d = 0;
+    let seq = -1;
     try {
       const st = e && e.state;
-      if (st && st.__inboxNav && typeof st.depth === 'number') d = st.depth;
+      if (st && st.__inboxNav && typeof st.seq === 'number') seq = st.seq;
     } catch (err) {}
-    if (d < S.navStack.length) {
-      while (S.navStack.length > d) navApplyClose(S.navStack.pop());
-    } else if (d > S.navStack.length) {
-      // 앞으로가기는 겹침을 되살리지 않는다 — 지금 깊이로 기록만 맞춰 뒤로가기가 꼬이지 않게
-      try { history.replaceState({ __inboxNav: true, depth: S.navStack.length }, ''); } catch (err) {}
+    const self = S.navSelfGo > 0;
+    if (self) S.navSelfGo--;
+    let closed = 0;
+    if (seq < 0) {
+      // 이 앱이 표시하지 않은 칸(이전 문서 등) → 바닥으로 간주해 열린 겹을 모두 닫는다
+      while (S.navStack.length) { navApplyClose(S.navStack.pop()); closed++; }
+    } else if (seq < S.navStack.length) {
+      while (S.navStack.length > seq) { navApplyClose(S.navStack.pop()); closed++; }
     }
+    if (!closed && !self) {
+      // 깊이가 어긋난 채 뒤로가기가 왔다 — 화면에 열린 겹이 있으면 반드시 한 겹 닫는다
+      // (앱이 직접 부른 history.go(-n) 의 도착(self)은 정상 정리이므로 건드리지 않는다)
+      const top = navTopVisibleToken();
+      if (top) {
+        const k = S.navStack.lastIndexOf(top);
+        if (k >= 0) S.navStack.splice(k, 1);
+        navApplyClose(top);
+        closed++;
+      }
+    }
+    navSyncEntry();   // 지금 칸의 seq 를 남은 스택 길이로 확정
+    if (!closed && S.navStack.length === 0 && seq <= 0) {
+      // 바닥인데 popstate 가 왔다 = 새로고침 등으로 같은 앱 칸이 겹쳐 있음 → 한 번 더 뒤로 가 실제 이전 페이지로
+      // (단, UI 닫기로 앱이 직접 부른 go(-n) 의 도착은 건너뛴다. 겹침이 여러 겹이면 연달아 최대 4칸까지)
+      const ownGo = self && S.navBounce === 0;
+      if (!ownGo && S.navBounce < 4) {
+        S.navBounce++;
+        S.navSelfGo++;
+        try { history.back(); } catch (err) { S.navSelfGo = Math.max(0, S.navSelfGo - 1); }
+        return;
+      }
+    }
+    if (closed || seq > 0) S.navBounce = 0;
   }
   function hideModalUI(id) { const m = $(id); if (m) m.hidden = true; }
   function openModalUI(id) {
@@ -461,6 +621,7 @@
       kind: (m.kind === 'image' || m.kind === 'file') ? m.kind : 'text',
       text: typeof m.text === 'string' ? m.text : '',
       to: normOwner(m.to),
+      tos: normTos(m.tos),   // v2.5.2: 복수 담당이면 담당 비서 전체(주 담당 포함, 2명 이상)
       itemId: m.itemId ? String(m.itemId) : '',
       itemTitle: typeof m.itemTitle === 'string' ? m.itemTitle : '',
       name: typeof m.name === 'string' ? m.name : '',
@@ -625,7 +786,7 @@
     const out = [];
     rawItems.forEach(function (x) {
       const it = cleanItem(x);
-      if (it) { it.owner = owner; out.push(it); }
+      if (it) { it.owner = owner; it.owners = cleanOwners(it.owners, owner); out.push(it); }
     });
     return out;
   }
@@ -671,7 +832,7 @@
       const mime = String(a.mime || 'application/octet-stream').slice(0, 80);
       if (!pt) pt = (/^text\/html/i.test(mime) || /\.html?$/i.test(nm)) ? 'html' : (/^application\/pdf/i.test(mime) || /\.pdf$/i.test(nm)) ? 'pdf' : (/^image\//i.test(mime) ? 'image' : 'file');
       out.push({
-        id: String(a.id || ('att-' + uuid().slice(0, 8))).slice(0, 60),
+        id: String(a.id || ('att-' + (strHash(sp + '|' + nm).replace(/[^0-9a-z]/gi, '') + '00000000').slice(0, 8))).slice(0, 60),   // v2.5.2: id 가 없으면 매 폴링 랜덤 uuid 대신 경로·이름 해시로 고정
         name: nm || 'file',
         mime: mime,
         size: Math.max(0, Number(a.size) || 0),
@@ -692,6 +853,8 @@
     return {
       id: String(raw.id || ('it-' + uuid().slice(0, 8))).slice(0, 80),
       owner: normOwner(raw.owner),
+      owners: cleanOwners(raw.owners, raw.owner),   // v2.5.2: 담당 복수 지정(없으면 [owner])
+      state: normReviewState(raw.state != null ? raw.state : raw.reviewState),   // v2.5.2: 확인 상태(없으면 '' → 추론)
       title: title,
       memo: String(raw.memo == null ? '' : raw.memo).replace(/\s+/g, ' ').trim().slice(0, 600),
       link: link,
@@ -875,20 +1038,22 @@
     return item;
   }
 
-  /* ================= 담당 변경 (v2.4.0) ================= */
-  // 카드마다 붙는 담당 비서 3분할 스위치(똑띠 · 단디 · 야무)
-  function buildAssigneeSwitch(owner) {
+  /* ================= 담당 변경 (v2.4.0 → v2.5.2 복수 담당) ================= */
+  // 카드·상세의 담당 비서 토글 칩(똑띠 · 단디 · 야무) — 여러 명 동시 선택 가능(최소 1명)
+  function buildAssigneeSwitch(owners) {
+    const list = Array.isArray(owners) ? owners : (owners ? [owners] : []);
     const box = document.createElement('div');
     box.className = 'seg assign-switch';
     box.setAttribute('role', 'group');
-    box.setAttribute('aria-label', '담당 비서 변경');
+    box.setAttribute('aria-label', '담당 비서 변경(여러 명 선택 가능)');
     OWNERS.forEach(function (o) {
+      const on = list.indexOf(o) >= 0;
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = 'seg-btn' + (o === owner ? ' on' : '');
+      b.className = 'seg-btn' + (on ? ' on' : '');
       b.dataset.act = 'assign';
       b.dataset.owner = o;
-      b.setAttribute('aria-pressed', o === owner ? 'true' : 'false');
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
       const dot = document.createElement('i');
       dot.className = 'cd ' + CD_CLS[o];
       b.appendChild(dot);
@@ -903,59 +1068,106 @@
     if (c < 0xAC00 || c > 0xD7A3) return '로';
     return ((c - 0xAC00) % 28) ? '으로' : '로';
   }
-  function applyDetailAsg(owner) {
+  function applyDetailAsg(owners) {
+    const list = Array.isArray(owners) ? owners : (owners ? [owners] : []);
     const box = $('detailAsg');
     if (!box) return;
     box.querySelectorAll('button[data-owner]').forEach(function (b) {
-      const on = b.dataset.owner === owner;
+      const on = list.indexOf(b.dataset.owner) >= 0;
       b.classList.toggle('on', on);
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
   }
-  function pushReassignNote(from, to, item) {
-    if (!item) return;
-    // 기존 방(지시·코멘트 스트림)에 항목 코멘트로 암호화 저장 → collect.py 가 그대로 수거한다
-    sendTextMessage('담당 변경: ' + from + ' → ' + to, to, { itemId: item.id, itemTitle: item.title });
+  // v2.5.2: 담당 비서 배지를 한 줄에 나란히(상징색 점 + 이름) — 공동 담당이면 모두 표시
+  function renderOwnerBadges(container, owners, badgeCls) {
+    if (!container) return;
+    container.textContent = '';
+    const list = (Array.isArray(owners) && owners.length) ? owners : ['똑띠'];
+    list.forEach(function (o) {
+      const sp = document.createElement('span');
+      sp.className = (badgeCls || 'badge') + ' b-' + OWNER_CLS[queueOwnerOf(o)];
+      sp.dataset.owner = o;
+      const bd = document.createElement('i'); bd.className = 'bd';
+      const nm = document.createElement('span'); nm.textContent = o;
+      sp.appendChild(bd); sp.appendChild(nm);
+      container.appendChild(sp);
+    });
   }
-  // 항목을 원래 큐에서 빼서 대상 비서 큐 맨 앞으로 옮긴다(모든 필드·첨부 메타 그대로).
-  function moveItemOwner(id, targetOwner) {
-    const to = queueOwnerOf(targetOwner);
+  function pushOwnerNote(item, prevOwners, nextOwners) {
+    if (!item) return;
+    const from = ownersLabel(prevOwners), to = ownersLabel(nextOwners);
+    if (from === to) return;
+    const rcpt = recipientOf(item);
+    // 기존 방(지시·코멘트 스트림)에 항목 코멘트로 암호화 저장 → collect.py 가 그대로 수거한다
+    sendTextMessage('담당 변경: ' + from + ' → ' + to, rcpt.to, { itemId: item.id, itemTitle: item.title, tos: rcpt.tos });
+  }
+  function refreshDetailOwnerUI(item) {
+    if (!item) return;
+    const ow = ownersOf(item);
+    renderOwnerBadges($('detailBadge'), ow);
+    renderOwnerBadges($('detailToBadge'), ow);
+    applyDetailAsg(ow);
+  }
+  // 항목의 담당(owners)을 바꾼다. 주 담당(owner)이 바뀌면 그 비서의 큐로 항목을 옮긴다(다른 큐는 건드리지 않음).
+  // 모든 필드(state·첨부 메타 포함)를 그대로 보존한다.
+  function applyItemOwners(id, nextOwners, preferPrimary) {
     const it = S.items.find(function (x) { return x.id === id; });
     if (!it || !S.queues) return null;
-    const from = queueOwnerOf(it.owner);
-    if (from === to) return null;
-    const fromSt = S.queues[from], toSt = S.queues[to];
-    if (!fromSt || !toSt) return null;
-    const idx = fromSt.items.findIndex(function (x) { return x.id === id; });
+    const next = OWNERS.filter(function (o) { return (nextOwners || []).indexOf(o) >= 0; });
+    if (!next.length) return null;   // 담당은 최소 1명
+    const curPrimary = queueOwnerOf(it.owner);
+    let nextPrimary;
+    if (preferPrimary && next.indexOf(preferPrimary) >= 0) nextPrimary = preferPrimary;
+    else if (next.indexOf(curPrimary) >= 0) nextPrimary = curPrimary;
+    else nextPrimary = next[0];
+    const curSt = S.queues[curPrimary];
+    const idx = curSt.items.findIndex(function (x) { return x.id === id; });
     if (idx < 0) return null;
-    const item = fromSt.items.splice(idx, 1)[0];
-    item.owner = to;
-    toSt.items.unshift(item);
-    // 올리는 동안 폴링이 옛 서버 상태로 덮지 않도록 두 큐 모두 로컬 변경 있음으로 표시
-    fromSt.dirty = true;
-    toSt.dirty = true;
-    // 첨부가 어느 큐에도 없는 순간이 없도록 대상 큐부터 새 rev로 올린다
-    queueChanged(to);
-    queueChanged(from);
+    let item = curSt.items[idx];
+    const prevOwners = ownersOf(item).slice();
+    if (nextPrimary === curPrimary) {
+      item.owner = curPrimary;
+      item.owners = next;
+      queueChanged(curPrimary);
+    } else {
+      item = curSt.items.splice(idx, 1)[0];
+      item.owner = nextPrimary;
+      item.owners = next;
+      S.queues[nextPrimary].items.unshift(item);
+      // 올리는 동안 폴링이 옛 서버 상태로 덮지 않도록 두 큐 모두 로컬 변경 있음으로 표시
+      curSt.dirty = true;
+      S.queues[nextPrimary].dirty = true;
+      // 첨부가 어느 큐에도 없는 순간이 없도록 대상 큐부터 새 rev로 올린다
+      queueChanged(nextPrimary);
+      queueChanged(curPrimary);
+    }
     if (S.detailId === id) {
-      $('detailBadge').className = 'badge b-' + OWNER_CLS[to];
-      $('detailOwner').textContent = to;
-      $('detailToBadge').className = 'badge b-' + OWNER_CLS[to];
-      $('detailToName').textContent = to;
-      applyDetailAsg(to);
+      refreshDetailOwnerUI(item);
       S.detailSig = detailItemSig(item);
     }
-    return { item: item, from: from, to: to };
+    return { item: item, owners: next, primary: nextPrimary, prevOwners: prevOwners };
   }
-  function reassignItem(id, targetOwner) {
-    const res = moveItemOwner(id, targetOwner);
+  // 담당 토글(카드·상세 스위치) — 켜고 끄기, 최소 1명 유지, 6초 되돌리기
+  function toggleItemOwner(id, who) {
+    const it = S.items.find(function (x) { return x.id === id; });
+    if (!it || !S.queues) return false;
+    const o = queueOwnerOf(who);
+    const cur = ownersOf(it);
+    const had = cur.indexOf(o) >= 0;
+    if (had && cur.length === 1) {
+      toast('담당은 최소 한 명은 있어야 해요.', 2200);
+      return false;
+    }
+    const next = had ? cur.filter(function (x) { return x !== o; }) : OWNERS.filter(function (x) { return x === o || cur.indexOf(x) >= 0; });
+    const prevPrimary = queueOwnerOf(it.owner);
+    const res = applyItemOwners(id, next, prevPrimary);
     if (!res) return false;
-    pushReassignNote(res.from, res.to, res.item);
-    toast('담당자를 ' + res.to + roJosa(res.to) + ' 변경했습니다', 6000, '되돌리기', function () {
-      const back = moveItemOwner(id, res.from);
+    pushOwnerNote(res.item, cur, next);
+    toast('담당을 ' + ownersLabel(next) + '로 변경했습니다', 6000, '되돌리기', function () {
+      const back = applyItemOwners(id, cur, prevPrimary);
       if (!back) { hideToast(); return; }
-      pushReassignNote(back.from, back.to, back.item);
-      toast('담당자를 ' + back.to + roJosa(back.to) + ' 되돌렸습니다', 2200);
+      pushOwnerNote(back.item, next, cur);
+      toast('담당을 ' + ownersLabel(cur) + '로 되돌렸습니다', 2200);
     });
     return true;
   }
@@ -979,7 +1191,7 @@
     const ack = latestAck();
     let s = 'A' + (ack ? (ack.rowId + ':' + ack.upto) : '') + '|';
     for (const m of S.messages) {
-      s += [m.localId, m.id || '', m.kind, m.status, m.to, m.itemId || '', m.itemTitle || '',
+      s += [m.localId, m.id || '', m.kind, m.status, m.to, (m.tos || []).join('/'), m.itemId || '', m.itemTitle || '',
             strHash(m.text), m.ts, m.createdAt || '', m.filePath || '', m.name || '', m.mime || '',
             m.size || 0, m.fileSize || 0].join(',') + ';';
     }
@@ -993,7 +1205,7 @@
       if (!st) continue;
       s += o + ':' + st.rev + ':' + (st.updatedAt || '') + ':' + (st.rowId || '') + '|';
       for (const it of st.items) {
-        s += [it.id, it.owner, it.title, it.memo, it.link, it.linkLabel, it.addedAt,
+        s += [it.id, it.owner, (it.owners || []).join('/'), it.state || '', it.title, it.memo, it.link, it.linkLabel, it.addedAt,
               strHash(it.body_md || ''),
               (it.links || []).map(function (l) { return l.url + '~' + l.label; }).join('^'),
               (it.attachments || []).map(function (a) {
@@ -1054,6 +1266,7 @@
           kind: row.kind === 'image' ? 'image' : (row.kind === 'file' ? 'file' : 'text'),
           text: typeof p.text === 'string' ? p.text : '',
           to: normOwner(p.to),
+          tos: normTos(p.tos),   // v2.5.2: 복수 담당 지시
           itemId: p.itemId ? String(p.itemId) : '',
           itemTitle: typeof p.itemTitle === 'string' ? p.itemTitle : '',
           name: p.name || '', mime: p.mime || '', size: Number(p.size) || 0,
@@ -1200,6 +1413,7 @@
         }
       }
       const pobj = { v: 1, cid: m.localId, type: m.kind, text: m.text || '', ts: m.ts, to: m.to || '똑띠' };
+      if (Array.isArray(m.tos) && m.tos.length > 1) pobj.tos = m.tos;   // v2.5.2: 복수 담당 지시는 담당 전체를 함께 적는다
       if (m.itemId || m.itemTitle) { pobj.itemId = m.itemId || ''; pobj.itemTitle = m.itemTitle || ''; }
       if (m.kind !== 'text') { pobj.name = m.name; pobj.mime = m.mime; pobj.size = m.size; }
       const payload = await encryptJson(pobj, S.cryptoKey);
@@ -1252,7 +1466,7 @@
   function sendTextMessage(text, to, ctx) {
     const m = {
       localId: uuid(), id: null, kind: 'text', text: text,
-      to: to, itemId: (ctx && ctx.itemId) || '', itemTitle: (ctx && ctx.itemTitle) || '',
+      to: to, tos: normTos(ctx && ctx.tos), itemId: (ctx && ctx.itemId) || '', itemTitle: (ctx && ctx.itemTitle) || '',
       draftTarget: (ctx && ctx.draftTarget) || '', draftRaw: (ctx && ctx.draftRaw) || '',
       name: '', mime: '', size: 0,
       ts: Date.now(), createdAt: null, filePath: null, fileSize: 0,
@@ -1275,7 +1489,7 @@
     const isImage = /^image\//i.test(file.type || '');
     const m = {
       localId: uuid(), id: null, kind: isImage ? 'image' : 'file', text: text || '',
-      to: to, itemId: (ctx && ctx.itemId) || '', itemTitle: (ctx && ctx.itemTitle) || '',
+      to: to, tos: normTos(ctx && ctx.tos), itemId: (ctx && ctx.itemId) || '', itemTitle: (ctx && ctx.itemTitle) || '',
       draftTarget: (ctx && ctx.draftTarget) || '', draftRaw: (ctx && ctx.draftRaw) || '',
       name: file.name || (isImage ? '사진' : '파일'),
       mime: file.type || 'application/octet-stream',
@@ -1516,7 +1730,7 @@
   /* ================= 그리기 — 확인 대기 ================= */
   function updateCounts() {
     const c = { all: S.items.length, '똑띠': 0, '단디': 0, '야무': 0 };
-    S.items.forEach(function (it) { if (c[it.owner] != null) c[it.owner]++; });
+    S.items.forEach(function (it) { ownersOf(it).forEach(function (o) { if (c[o] != null) c[o]++; }); });
     $('cntAll').textContent = c.all;
     $('cntTtokti').textContent = c['똑띠'];
     $('cntDandi').textContent = c['단디'];
@@ -1524,6 +1738,23 @@
     $('tabQueueN').textContent = c.all;
     document.querySelectorAll('#ownerChips .chip').forEach(function (b) {
       const on = b.dataset.filter === S.filter;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    // v2.5.2: 확인 상태 건수 — 지금 고른 담당 필터 안에서 센다(칩을 눌렀을 때 보일 건수와 같게)
+    const sc = { all: 0, unread: 0, recheck: 0, hold: 0 };
+    S.items.forEach(function (it) {
+      if (!ownerMatches(it, S.filter)) return;
+      sc.all++;
+      const st = reviewStateOf(it);
+      if (sc[st] != null) sc[st]++;
+    });
+    if ($('cntStateAll')) $('cntStateAll').textContent = sc.all;
+    if ($('cntStateUnread')) $('cntStateUnread').textContent = sc.unread;
+    if ($('cntStateRecheck')) $('cntStateRecheck').textContent = sc.recheck;
+    if ($('cntStateHold')) $('cntStateHold').textContent = sc.hold;
+    document.querySelectorAll('#stateChips .chip').forEach(function (b) {
+      const on = b.dataset.sfilter === S.stateFilter;
       b.classList.toggle('on', on);
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
@@ -1539,7 +1770,9 @@
     img.width = 64; img.height = 64;
     const t = document.createElement('p');
     t.className = 'q-empty-title';
-    t.textContent = S.filter === 'all' ? '밀린 업무가 없어요' : S.filter + '에게 맡긴 확인 대기가 없어요';
+    t.textContent = (S.filter === 'all' && S.stateFilter === 'all') ? '밀린 업무가 없어요'
+      : (S.filter === 'all' ? ('‘' + ((RSTATE_META[S.stateFilter] || {}).label || '') + '’ 상태의 확인 대기가 없어요')
+        : (S.stateFilter === 'all' ? S.filter + '에게 맡긴 확인 대기가 없어요' : S.filter + ' · ' + (((RSTATE_META[S.stateFilter] || {}).label) || '') + ' 확인 대기가 없어요'));
     const s = document.createElement('p');
     s.className = 'q-empty-sub';
     s.textContent = '오른쪽 아래 ‘항목 추가’로 직접 더하거나, 지시 채팅에서 새로 남겨 보세요.';
@@ -1585,7 +1818,8 @@
 
     const top = document.createElement('div');
     top.className = 'card-top';
-    top.appendChild(buildAssigneeSwitch(it.owner));
+    top.appendChild(makeStateBadge(it));                      // v2.5.2: 확인 상태 배지(제목 위)
+    top.appendChild(buildAssigneeSwitch(ownersOf(it)));     // v2.5.2: 담당 복수 토글 칩
 
     if (it.link) {
       const a = document.createElement('a');
@@ -1772,12 +2006,10 @@
     const to = document.createElement('span');
     to.className = 'ii-to';
     const toLab = document.createElement('span'); toLab.textContent = '받는 곳';
-    const badge = document.createElement('span');
-    badge.className = 'badge b-' + OWNER_CLS[it.owner];
-    const bd = document.createElement('i'); bd.className = 'bd';
-    const bname = document.createElement('span'); bname.textContent = it.owner;
-    badge.appendChild(bd); badge.appendChild(bname);
-    to.appendChild(toLab); to.appendChild(badge);
+    const badgeRow = document.createElement('span');
+    badgeRow.className = 'badge-row';
+    renderOwnerBadges(badgeRow, ownersOf(it));
+    to.appendChild(toLab); to.appendChild(badgeRow);
     const x = document.createElement('button');
     x.type = 'button'; x.className = 'ii-close';
     x.textContent = '닫기';
@@ -1900,8 +2132,9 @@
     if (!text && !files.length) return;
     input.value = '';
     detailAutosize(input);
-    const to = OWNERS.indexOf(it.owner) >= 0 ? it.owner : '똑띠';
-    const ctx = { itemId: it.id, itemTitle: it.title, draftTarget: inlineDraftTarget(it.id), draftRaw: rawText };
+    const rcpt = recipientOf(it);
+    const to = rcpt.to;
+    const ctx = { itemId: it.id, itemTitle: it.title, tos: rcpt.tos, draftTarget: inlineDraftTarget(it.id), draftRaw: rawText };
     // v2.3.1 방식 그대로: 초안은 flushMessage 저장 성공 때만 정리(draftSettleSent)
     if (files.length) {
       clearInlinePending();
@@ -1925,7 +2158,9 @@
     const list = $('queueList');
     if (!list) return;
     const prevTop = list.scrollTop;              // v2.3: 목록을 다시 그려도 스크롤 위치 보존
-    const items = S.filter === 'all' ? S.items : S.items.filter(function (x) { return x.owner === S.filter; });
+    const items = S.items.filter(function (x) {
+      return ownerMatches(x, S.filter) && (S.stateFilter === 'all' || reviewStateOf(x) === S.stateFilter);
+    });
     if (S.inlineId && !items.some(function (x) { return x.id === S.inlineId; })) navClose('inline');   // v2.5.1: 항목이 사라지면 인라인 층·history 도 함께 정리
     const qv = $('queueView');
     if (qv) qv.classList.toggle('inline-open', !!S.inlineId);   // 인라인 열린 동안 FAB 숨김
@@ -1994,11 +2229,12 @@
     const head = document.createElement('div');
     head.className = 'bhead';
     const to = OWNERS.indexOf(m.to) >= 0 ? m.to : '똑띠';
+    const tos = (Array.isArray(m.tos) && m.tos.length > 1) ? m.tos : [to];   // v2.5.2: 복수 담당이면 모두 표시
     const tb = document.createElement('span');
     tb.className = 'to-badge to-' + OWNER_CLS[to];
     const bd = document.createElement('i'); bd.className = 'bd';
     tb.appendChild(bd);
-    tb.appendChild(document.createTextNode('→ ' + to));
+    tb.appendChild(document.createTextNode('→ ' + tos.join(' · ')));
     head.appendChild(tb);
     if (m.itemTitle) {
       const tag = document.createElement('span');
@@ -2280,7 +2516,7 @@
   }
   function detailItemSig(it) {
     return JSON.stringify([
-      it.id, it.owner, it.title, it.memo, it.link, it.linkLabel, it.addedAt,
+      it.id, it.owner, it.owners || [], it.state || '', it.title, it.memo, it.link, it.linkLabel, it.addedAt,
       strHash(it.body_md || ''),
       (it.links || []).map(function (l) { return [l.url, l.label]; }),
       (it.attachments || []).map(function (a) {
@@ -2400,7 +2636,7 @@
     S.htmlLoadedKey = ''; S.preferDetailTab = null; S.detailRestore = null;
     $('detailView').hidden = true;
     clearDetailPending();
-    const f = $('htmlFrame'); if (f) f.removeAttribute('srcdoc');
+    const f = $('htmlFrame'); if (f) replaceHtmlFrame(null);   // v2.5.2: srcdoc 제거 대신 새 빈 iframe 으로(히스토리 칸 안 쌓음)
     S.detailTabsList = [];
     renderQueue();   // 코멘트 배지 등 목록 카드를 최신 상태로
   }
@@ -2417,15 +2653,14 @@
   }
   function fillDetail(it, keepTab) {
     $('detailTitle').textContent = it.title;
-    $('detailBadge').className = 'badge b-' + OWNER_CLS[it.owner];
-    $('detailOwner').textContent = it.owner;
+    renderOwnerBadges($('detailBadge'), ownersOf(it));
+    setDetailStateBadge(it);
     $('detailAdded').textContent = full(it.addedAt) + ' 추가';
     const memo = $('detailMemo');
     memo.textContent = it.memo || '';
     memo.hidden = !it.memo;
-    $('detailToBadge').className = 'badge b-' + OWNER_CLS[it.owner];
-    $('detailToName').textContent = it.owner;
-    applyDetailAsg(it.owner);
+    renderOwnerBadges($('detailToBadge'), ownersOf(it));
+    applyDetailAsg(ownersOf(it));
 
     const lk = $('detailLinks');
     lk.textContent = '';
@@ -2467,8 +2702,22 @@
     }
     nav.hidden = !tabs.length;
     let key = keepTab ? S.detailTab : null;
-    if (S.preferDetailTab && tabs.some(function (t) { return t.key === S.preferDetailTab; })) key = S.preferDetailTab;
+    const pref = S.preferDetailTab;
+    if (pref && tabs.some(function (t) { return t.key === pref; })) key = pref;
+    else if (pref) key = pref;   // v2.5.2: 첨부 id 가 바뀌었을 수 있다 — 아래에서 같은 첨부 탭으로 이어 간다
     S.preferDetailTab = null;
+    // v2.5.2: 큐를 다시 올리면 첨부 id 가 바뀔 수 있다(collect.py 가 업로드마다 att-xxxx 재발급).
+    // 보던 첨부 탭(att:<id>)이 사라졌으면 같은 파일(이름·미리보기 형식)의 새 탭으로 이어 본다 — 본문 탭으로 튕기지 않는다.
+    if (key && key.indexOf('att:') === 0 && !tabs.some(function (t) { return t.key === key; })) {
+      const prev = S.detailAtt;
+      let match = null;
+      if (prev) {
+        match = tabs.find(function (t) { return t.att && t.att.name === prev.name && t.att.preview_type === prev.preview_type; }) ||
+                tabs.find(function (t) { return t.att && t.att.preview_type === prev.preview_type; });
+      }
+      if (!match) match = tabs.find(function (t) { return !!(t.att && t.key.indexOf('att:') === 0); });
+      if (match) key = match.key;
+    }
     if (!key || !tabs.some(function (t) { return t.key === key; })) key = tabs.length ? tabs[0].key : null;
     if (key) selectDetailTab(key, { force: !!keepTab });
     else { S.detailTab = null; hideAllPanes(); }
@@ -2492,6 +2741,22 @@
     // 미리보기는 sandbox="" 로 스크립트를 막는다. 막힌 <script> 태그가 콘솔 오류를 내지 않도록
     // srcdoc에 넣기 전에 <script> 요소를 덜어낸다(스타일·구조는 그대로 보존).
     return String(html == null ? '' : html).replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '');
+  }
+  // v2.5.2: HTML 미리보기 iframe 을 새 요소로 갈아 끼운다.
+  // 같은 iframe 의 srcdoc 을 다시 쓰거나 지우면 브라우저의 '공동 세션 히스토리'에 iframe 칸이 쌓이고,
+  // 그 뒤로가기는 iframe 안에서 먼저 먹혀 앱 화면은 그대로 → '뒤로가기 무반응'이 된다(Chromium 실측).
+  // 새로 만든 iframe 의 첫 srcdoc 적재는 히스토리 칸을 만들지 않는다.
+  function replaceHtmlFrame(srcdocHtml) {
+    const old = $('htmlFrame');
+    if (!old || !old.parentNode) return old;
+    const f = document.createElement('iframe');
+    f.id = 'htmlFrame';
+    f.setAttribute('sandbox', '');
+    f.setAttribute('title', old.getAttribute('title') || 'HTML 미리보기');
+    f.setAttribute('referrerpolicy', 'no-referrer');
+    if (srcdocHtml != null) f.srcdoc = srcdocHtml;
+    old.parentNode.replaceChild(f, old);
+    return f;
   }
   async function getAttText(att) {
     const c = await getAttBlob(att);
@@ -2558,10 +2823,19 @@
           return;
         }
         S.htmlLoadedKey = '';
-        frame.removeAttribute('srcdoc');
+        const prevSrcdoc = frame.getAttribute('srcdoc');
         const text = await getAttText(att);
         if (S.detailId !== itemId || S.detailTab !== key) return;
-        frame.srcdoc = stripScriptsForPreview(text);
+        const html = stripScriptsForPreview(text);
+        if (prevSrcdoc != null && prevSrcdoc === html) {
+          // v2.5.2: 첨부가 재업로드돼 id·경로만 바뀌고 내용이 같으면 iframe 을 그대로 둔다(스크롤·읽던 위치 유지)
+          S.htmlLoadedKey = attKeyOf(att);
+          $('btnHtmlDl').disabled = false; $('btnHtmlOpen').disabled = false;
+          restoreDetailScrollSoon();
+          return;
+        }
+        // v2.5.2: srcdoc 를 직접 바꾸지 않고 새 iframe 으로 갈아 끼워 iframe 히스토리 칸이 쌓이지 않게 한다
+        replaceHtmlFrame(html);
         S.htmlLoadedKey = attKeyOf(att);
         $('btnHtmlDl').disabled = false; $('btnHtmlOpen').disabled = false;
         restoreDetailScrollSoon();
@@ -2806,8 +3080,9 @@
     if (!text && !files.length) return;
     input.value = '';
     detailAutosize(input);
-    const to = OWNERS.indexOf(it.owner) >= 0 ? it.owner : '똑띠';
-    const ctx = { itemId: it.id, itemTitle: it.title, draftTarget: 'item:' + it.id, draftRaw: rawText };
+    const rcpt = recipientOf(it);
+    const to = rcpt.to;
+    const ctx = { itemId: it.id, itemTitle: it.title, tos: rcpt.tos, draftTarget: 'item:' + it.id, draftRaw: rawText };
     // v2.3.1: 초안은 여기서 지우지 않는다 — flushMessage 저장 성공 때만 정리(draftSettleSent).
     if (files.length) {
       S.detailPending = [];
@@ -3148,12 +3423,21 @@
       updateCounts();
       renderQueue();
     });
+    $('stateChips').addEventListener('click', function (e) {
+      const chip = e.target.closest('.chip');
+      if (!chip) return;
+      S.stateFilter = RSTATES.indexOf(chip.dataset.sfilter) >= 0 ? chip.dataset.sfilter : 'all';
+      const list = $('queueList');
+      if (list) list.scrollTop = 0;
+      updateCounts();
+      renderQueue();
+    });
     $('queueList').addEventListener('click', function (e) {
       const btn = e.target.closest('button[data-act]');
       if (btn) {
         const card = btn.closest('.card');
         if (!card) return;
-        if (btn.dataset.act === 'assign') { if (btn.dataset.owner) reassignItem(card.dataset.id, btn.dataset.owner); }
+        if (btn.dataset.act === 'assign') { if (btn.dataset.owner) toggleItemOwner(card.dataset.id, btn.dataset.owner); }
         // v2.5.0: 지시 채팅 탭으로 옮기지 않고 그 카드 바로 아래에 인라인 입력창을 펼친다
         else if (btn.dataset.act === 'instruct') toggleInlineInstruction(card.dataset.id);
         else if (btn.dataset.act === 'done') completeItem(card.dataset.id);
@@ -3266,7 +3550,7 @@
     $('detailAsg').addEventListener('click', function (e) {
       const b = e.target.closest('button[data-owner]');
       if (!b || !S.detailId) return;
-      reassignItem(S.detailId, b.dataset.owner);
+      toggleItemOwner(S.detailId, b.dataset.owner);
     });
     $('detailTabs').addEventListener('click', function (e) {
       const b = e.target.closest('.dtab');

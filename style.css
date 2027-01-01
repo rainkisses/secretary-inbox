@@ -1577,3 +1577,32 @@ html[data-theme="dark"] .update-banner .ub-btn { background: #0f5c3b; color: #f2
 .fatal-title { margin: 10px 0 6px; font-size: 19px; font-weight: 800; }
 .fatal-desc { margin: 0 0 4px; font-size: 13.5px; color: var(--muted); line-height: 1.6; }
 .fatal .btn { margin-top: 14px; }
+
+/* ════════════════════════════════════════════════════════════════
+   v2.5.2 — 확인 상태 배지 · 상태 필터 칩 · 복수 담당 배지
+   ════════════════════════════════════════════════════════════════ */
+.sbadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px 0 6px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  font-size: 11px;
+  font-weight: 750;
+  line-height: 1;
+  white-space: nowrap;
+}
+.sbadge .sb-ico { font-size: 11px; line-height: 1; }
+.sbadge.rs-unread { background: var(--surface-soft); color: var(--muted); border-color: var(--line); }
+.sbadge.rs-recheck { background: #e0f2fe; color: #075985; border-color: #bae6fd; }
+.sbadge.rs-hold { background: #fef3c7; color: #92400e; border-color: #fde68a; }
+html[data-theme="dark"] .sbadge.rs-recheck { background: #0c2a3d; color: #7dd3fc; border-color: #14486a; }
+html[data-theme="dark"] .sbadge.rs-hold { background: #3a2a08; color: #fcd34d; border-color: #5a4210; }
+
+.state-chips { padding-top: 0; }
+.state-chips .chip { height: 32px; padding: 0 11px; font-size: 12.5px; }
+.state-chips .chip .sb-ico { font-size: 12px; line-height: 1; }
+
+.badge-row { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }

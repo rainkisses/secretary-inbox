@@ -1,5 +1,5 @@
-/* 靑林밀린업무방(secretary-inbox) 서비스 워커 v2.5.1
- * - 캐시 이름: secretary-inbox-v2.5.1 (이 앱 전용 — 이전 버전 캐시는 activate 때 정리)
+/* 靑林밀린업무방(secretary-inbox) 서비스 워커 v2.5.2
+ * - 캐시 이름: secretary-inbox-v2.5.2 (이 앱 전용 — 이전 버전 캐시는 activate 때 정리)
  * - 앱 셸(HTML·JS·CSS·아이콘)은 network-first + 타임아웃 → 실패·타임아웃·비정상 응답이면 캐시 폴백
  *   (느린 회선·백그라운드 복귀에서도 무한 대기·빈 화면 없음)
  * - activate 때 자기 캐시 prefix(secretary-inbox-*)만 정리 (다른 앱 캐시는 건드리지 않음)
@@ -11,8 +11,9 @@
  * - v2.4.0: 항목 담당 변경(똑띠 ↔ 단디 ↔ 야무) 스위치·큐 이동·담당 변경 코멘트, 앱 자산 버전 ?v=2.4.0
  * - v2.5.0: 카드 `지시·자료 남기기` → 그 카드 바로 아래 인라인 입력창(지시 채팅 탭으로 이동 없음)
  * - v2.5.1: 안드로이드·브라우저 뒤로가기(popstate) 지원 — 상세·인라인 지시·이미지 크게 보기·모달을 history 겹침 스택으로 열고 뒤로가기로 닫음, 앱 자산 버전 ?v=2.5.1
+ * - v2.5.2: 뒤로가기 자가치유(겹침 스택 seq 재확정·열린 겹 강제 닫기·겹친 앱 칸 건너뛰기), HTML 미리보기 탭 유지(첨부 id 변경·폴링에도 본문으로 튕기지 않음), 확인 상태(state) 배지·필터, 담당 복수 지정(owners), 앱 자산 버전 ?v=2.5.2
  */
-const VERSION = 'secretary-inbox-v2.5.1';
+const VERSION = 'secretary-inbox-v2.5.2';
 const PREFIX = 'secretary-inbox-';
 const BASE = '/secretary-inbox/';
 const NAV_TIMEOUT_MS = 3500;     // 화면(HTML) 네트워크 대기 최대 — 넘으면 캐시 셸로 즉시 폴백
@@ -23,16 +24,16 @@ let degradedUntil = 0;
 const ASSETS = [
   BASE,
   BASE + 'index.html',
-  BASE + 'style.css?v=2.5.1',
-  BASE + 'app.js?v=2.5.1',
-  BASE + 'manifest.webmanifest?v=2.5.1',
-  BASE + 'icons/icon.svg?v=2.5.1',
-  BASE + 'icons/icon-maskable.svg?v=2.5.1',
-  BASE + 'icons/icon-192.png?v=2.5.1',
-  BASE + 'icons/icon-512.png?v=2.5.1',
-  BASE + 'icons/icon-maskable-512.png?v=2.5.1',
-  BASE + 'icons/apple-touch-icon.png?v=2.5.1',
-  BASE + 'icons/favicon-32.png?v=2.5.1'
+  BASE + 'style.css?v=2.5.2',
+  BASE + 'app.js?v=2.5.2',
+  BASE + 'manifest.webmanifest?v=2.5.2',
+  BASE + 'icons/icon.svg?v=2.5.2',
+  BASE + 'icons/icon-maskable.svg?v=2.5.2',
+  BASE + 'icons/icon-192.png?v=2.5.2',
+  BASE + 'icons/icon-512.png?v=2.5.2',
+  BASE + 'icons/icon-maskable-512.png?v=2.5.2',
+  BASE + 'icons/apple-touch-icon.png?v=2.5.2',
+  BASE + 'icons/favicon-32.png?v=2.5.2'
 ];
 
 // 타임아웃이 걸린 fetch (AbortController). 넘기면 reject → 호출부에서 캐시로 폴백.
